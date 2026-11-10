@@ -148,12 +148,15 @@ guarantees are:
 * **Append, don't insert.** `setup-tproxy.sh` uses `-A` for its
   `PREROUTING` jump so Docker's `-j DOCKER` evaluates first; only
   LAN-sourced traffic falls through to TProxy.
-* **Bypass list covers Docker subnets.** The TProxy bypass list includes
+* **Bypass list covers Docker subnets and DNS.** The TProxy bypass list includes
   `172.16.0.0/12`, which contains the default Docker bridge address space,
   so container destinations are never marked. Destinations owned by the
-  router itself (`-m addrtype --dst-type LOCAL`) are bypassed as well.
+  router itself (`-m addrtype --dst-type LOCAL`) and DNS queries (`TCP`/`UDP`
+  port 53, which are handled by `nat/PREROUTING REDIRECT`) are bypassed in
+  `mangle` as well.
 * **MASQUERADE coexistence.** `setup-multipath.sh` appends
-  `nat/POSTROUTING -o $IFx -j MASQUERADE` rules; these do not overlap with
+  `nat/POSTROUTING -o $IFx -m comment --comment faure-multipath-masq -j MASQUERADE`
+  rules and cleans them up by comment tag; these do not overlap with
   Docker's `-s 172.17.0.0/16 ! -o docker0 -j MASQUERADE` rule.
 
 The one **intentional** exception is `monitor-traffic-limit.sh`: when the

@@ -6,7 +6,7 @@
 #
 # File: regression.sh
 # Author: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-11-10 15:30:00
 #
 # Only source guarded scripts and exercise functions with command mocks.
 # Never invoke the installer, setup or monitor entrypoints here.
@@ -108,8 +108,25 @@ test_gateway_prefers_updated_routes() (
     assert_equal 192.0.2.253 "$(get_gateway wan0 100)"
     MAIN_ROUTES='default via 192.0.2.254 dev wan0 proto dhcp linkdown'
     assert_equal 192.0.2.1 "$(get_gateway wan0 100)"
+    MAIN_ROUTES=$'default\n\tnexthop via 192.0.2.9 dev wan0 weight 1\n\tnexthop via 198.51.100.1 dev wan1 weight 1'
+    assert_equal 192.0.2.9 "$(get_gateway wan0)"
     MAIN_ROUTES=""
     assert_equal 192.0.2.1 "$(get_gateway wan0 100)"
+)
+
+test_subnet_ignores_host_routes() (
+    ip() {
+        case "$*" in
+            "-4 route show dev wan0 scope link")
+                printf '%s\n' \
+                    '10.0.0.1 scope link' \
+                    '192.0.2.0/24 proto kernel scope link src 192.0.2.2 linkdown' \
+                    '192.0.2.0/24 proto kernel scope link src 192.0.2.2'
+                ;;
+            *) return 99 ;;
+        esac
+    }
+    assert_equal "192.0.2.0/24" "$(get_subnet wan0)"
 )
 
 mock_probes() {
@@ -304,6 +321,20 @@ test_optional_ipv6_cleanup() (
     mock_firewall
     ip6tables() { return 1; }
     assert_status 0 clear_ttl_bypass wan0
+    assert_status 0 clear_ttl_bypass --all
+)
+
+test_tproxy_chain_bypasses_dns() (
+    # shellcheck source=../scripts/setup-tproxy.sh
+    source "$ROOT_DIR/scripts/setup-tproxy.sh"
+    iptables() {
+        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
+    }
+    setup_tproxy_chain >/dev/null
+    assert_calls "iptables -t mangle -A $CHAIN_NAME -p udp --dport 53 -j RETURN" 1
+    assert_calls "iptables -t mangle -A $CHAIN_NAME -p tcp --dport 53 -j RETURN" 1
+    assert_calls "iptables -t mangle -A $CHAIN_NAME -p tcp -j TPROXY --tproxy-mark $TPROXY_MARK --on-port $TPROXY_PORT" 1
+    assert_calls "iptables -t mangle -A $CHAIN_NAME -p udp -j TPROXY --tproxy-mark $TPROXY_MARK --on-port $TPROXY_PORT" 1
 )
 
 mock_listeners() {
@@ -473,6 +504,10 @@ test_systemd_path_escaping() (
         "$(render_systemd_unit '/srv/faure with spaces' "$unit" | grep '^ExecStart=')"
     assert_equal 'ExecStart="/srv/quote\"back\\percent%%dollar$and&pipe|/scripts/setup-multipath.sh"' \
         "$(render_systemd_unit '/srv/quote"back\percent%dollar$and&pipe|' "$unit" | grep '^ExecStart=')"
+    assert_equal 'ExecStart="/srv/faure with spaces/scripts/setup-tproxy.sh"' \
+        "$(render_systemd_unit '/srv/faure with spaces' "$ROOT_DIR/systemd/tproxy-routing.service" | grep '^ExecStart=')"
+    assert_equal 'ExecStart="/srv/faure with spaces/scripts/monitor-uplink.sh"' \
+        "$(render_systemd_unit '/srv/faure with spaces' "$ROOT_DIR/systemd/monitor-uplink.service" | grep '^ExecStart=')"
 )
 
 tests=(
@@ -480,6 +515,7 @@ tests=(
     test_single_uplink
     test_empty_getters
     test_gateway_prefers_updated_routes
+    test_subnet_ignores_host_routes
     test_probe_preserves_existing_routes
     test_probe_existing_route_icmp
     test_probe_icmp_cleanup
@@ -493,6 +529,7 @@ tests=(
     test_dns_cleanup_idempotent
     test_firewall_errors
     test_optional_ipv6_cleanup
+    test_tproxy_chain_bypasses_dns
     test_all_listener_protocols
     test_listener_query_failure
     test_listener_deadline

@@ -11,7 +11,7 @@
 # File Created: 2025-12-31 10:33:40
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-11-10 15:30:00
 ##
 
 # Source configuration (defaults + optional /etc/faure override).
@@ -80,15 +80,17 @@ secondary_uplink_enabled() {
     secondary_uplink_configured && [ -n "$(get_ip "$IF2")" ]
 }
 
-# Print the first on-link (scope link, not linkdown) IPv4 subnet of an iface.
+# Print the first on-link (scope link, not linkdown) IPv4 CIDR subnet of an
+# interface, ignoring /32 host routes that lack a prefix length.
 # Usage: get_subnet <interface>
 get_subnet() {
     ip -4 route show dev "$1" scope link 2>/dev/null \
-        | awk '!/linkdown/ { print $1; exit }' || true
+        | awk '!/linkdown/ && $1 ~ /\// { print $1; exit }' || true
 }
 
 # Print the gateway for an interface. Sources, in order of preference:
-#   1. the main table's "default via" route (prefer DHCP / netplan updates)
+#   1. the main table's "default via" route (prefer DHCP / netplan updates,
+#      falling back to a matching multipath "nexthop via ... dev <iface>")
 #   2. the default route already installed in <table_id> (if still reachable)
 #   3. heuristic: the ".1" host of the on-link subnet (typical /24 tethering)
 #   4. IF1_GW_FALLBACK, only for $IF1 (empty disables)
@@ -97,10 +99,21 @@ get_gateway() {
     local iface=$1 table=${2:-} gw="" subnet
 
     gw=$(ip -4 route show default dev "$iface" 2>/dev/null \
-        | awk '$1 == "default" && $2 == "via" && !/linkdown/ {
-            if ($0 ~ / proto (dhcp|static)( |$)/) { preferred = $3; exit }
-            if (gateway == "") gateway = $3
-        } END { print (preferred != "" ? preferred : gateway) }' || true)
+        | awk -v dev="$iface" '
+            $1 == "default" && $2 == "via" && !/linkdown/ {
+                if ($0 ~ / proto (dhcp|static)( |$)/) { preferred = $3; exit }
+                if (gateway == "") gateway = $3
+            }
+            $1 == "nexthop" && $2 == "via" && !/linkdown/ {
+                for (i = 1; i < NF; i++) {
+                    if ($i == "dev" && $(i + 1) == dev && nexthop == "") nexthop = $3
+                }
+            }
+            END {
+                if (preferred != "") print preferred
+                else if (gateway != "") print gateway
+                else if (nexthop != "") print nexthop
+            }' || true)
 
     if [ -z "$gw" ] && [ -n "$table" ]; then
         gw=$(ip -4 route show table "$table" default dev "$iface" 2>/dev/null \
@@ -303,21 +316,28 @@ egress_rewrite_rules() {
     find_rules "$1" mangle POSTROUTING "$(egress_rewrite_regex "$2" "$3")"
 }
 
-# ERE matching the TTL/HL rewrite rules on <iface> (any value).
-# Usage: egress_rewrite_regex <TTL|HL> <iface>
+# ERE matching the TTL/HL rewrite rules on <iface> (or any iface when omitted).
+# Usage: egress_rewrite_regex <TTL|HL> [iface]
 egress_rewrite_regex() {
-    printf '^-A POSTROUTING .*-o %s .*-j %s( |$)' "${2//./\\.}" "$1"
+    local target=$1 iface=${2:-}
+    if [ -n "$iface" ]; then
+        printf '^-A POSTROUTING .*-o %s .*-j %s( |$)' "${iface//./\\.}" "$target"
+    else
+        printf '^-A POSTROUTING .*-o [^[:space:]]+ .*-j %s( |$)' "$target"
+    fi
 }
 
-# Remove any TTL/HL rewrite rule installed on the given iface (all values,
-# so value changes or legacy duplicates are cleaned up too).
-# Usage: clear_ttl_bypass <iface>
+# Remove any TTL/HL rewrite rule installed on the given iface (or across all
+# interfaces when "--all" is passed, so value/interface changes or legacy
+# duplicates are cleaned up too).
+# Usage: clear_ttl_bypass <iface|--all>
 clear_ttl_bypass() {
-    local iface=${1:-}
+    local iface=${1:-} match=""
     [ -n "$iface" ] || return 0
-    delete_rules iptables mangle POSTROUTING "$(egress_rewrite_regex TTL "$iface")" || return 1
-    delete_rules ip6tables mangle POSTROUTING "$(egress_rewrite_regex HL "$iface")" 2>/dev/null \
-        || log_warn "Could not clear IPv6 Hop-Limit rules on $iface."
+    [ "$iface" = "--all" ] || match=$iface
+    delete_rules iptables mangle POSTROUTING "$(egress_rewrite_regex TTL "$match")" || return 1
+    delete_rules ip6tables mangle POSTROUTING "$(egress_rewrite_regex HL "$match")" 2>/dev/null \
+        || log_warn "Could not clear IPv6 Hop-Limit rules on ${match:-all interfaces}."
 }
 
 # Apply (or, if disabled, just clean up) the TTL/HL rewrite on a WAN iface.
@@ -345,8 +365,8 @@ apply_ttl_bypass() {
         log_warn "TTL bypass: failed to install IPv4 TTL rule on $iface (xt_TTL module missing?)."
     fi
 
-    # IPv6 is best-effort: skip silently when ip6tables is not installed.
-    if command -v ip6tables >/dev/null 2>&1; then
+    # IPv6 is best-effort: skip silently when ip6tables or kernel IPv6 is absent.
+    if command -v ip6tables >/dev/null 2>&1 && [ -d /proc/sys/net/ipv6 ]; then
         if ip6tables -t mangle -A POSTROUTING -o "$iface" -j HL --hl-set "$val" 2>/dev/null; then
             log_info "TTL bypass: $iface egress Hop-Limit pinned to $val (IPv6)."
         else

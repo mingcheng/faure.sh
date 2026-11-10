@@ -11,7 +11,7 @@
 # File Created: 2025-12-27 23:53:23
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-11-10 15:30:00
 ##
 #
 # Read-only report of the live multipath / TProxy / TTL state. Exits 1 when
@@ -72,22 +72,33 @@ check_rule() {
     fi
 }
 
+check_table_default() {
+    local table=$1 iface=$2
+    if ip -4 route show table "$table" default 2>/dev/null | grep -q '^default '; then
+        log_pass "Table $table has a default route ($iface)."
+    else
+        fail "Table $table has NO default route ($iface)."
+    fi
+}
+
 check_rule "$PRIO_MARK1" "Fwmark $MARK1 -> Table $TABLE1"
 if [ -n "$(get_ip "$IF1")" ]; then
     check_rule "$PRIO_SRC1" "Source IP1 -> Table $TABLE1"
+    check_table_default "$TABLE1" "$IF1"
 else
-    log_info "Primary uplink has no IPv4 address; skipping its source rule check."
+    log_info "Primary uplink has no IPv4 address; skipping its source rule and table $TABLE1 checks."
 fi
 if [ "$HAS_SECONDARY_UPLINK" -eq 1 ]; then
     check_rule "$PRIO_MARK2" "Fwmark $MARK2 -> Table $TABLE2"
     check_rule "$PRIO_SRC2" "Source IP2 -> Table $TABLE2"
+    check_table_default "$TABLE2" "$IF2"
 else
     log_info "Secondary uplink disabled; skipping $MARK2 / table $TABLE2 rule checks."
 fi
 
 # 3. Check IPTables
 echo ""
-echo "--- 3. IPTables Mangle Rules ---"
+echo "--- 3. IPTables Mangle & NAT Rules ---"
 
 if iptables -t mangle -S MULTIPATH_MARK >/dev/null 2>&1; then
     log_pass "Chain MULTIPATH_MARK exists."
@@ -101,6 +112,27 @@ else
     fail "MULTIPATH_MARK NOT hooked in PREROUTING."
 fi
 
+if [ -n "$(find_rules iptables mangle OUTPUT "-j CONNMARK --restore-mark")" ]; then
+    log_pass "CONNMARK restore hooked in mangle OUTPUT."
+else
+    fail "CONNMARK restore NOT hooked in mangle OUTPUT."
+fi
+
+check_masq_iface() {
+    local iface=$1
+    [ -n "$iface" ] || return
+    if [ -n "$(find_rules iptables nat POSTROUTING "-o ${iface//./\\.} .*-j MASQUERADE( |$)")" ]; then
+        log_pass "NAT MASQUERADE configured on $iface."
+    else
+        fail "NAT MASQUERADE missing on $iface."
+    fi
+}
+
+check_masq_iface "$IF1"
+if [ "$HAS_SECONDARY_UPLINK" -eq 1 ]; then
+    check_masq_iface "$IF2"
+fi
+
 # 3a. TProxy: optional as a whole, but must be complete once installed.
 echo ""
 echo "--- 3a. TProxy ---"
@@ -111,6 +143,20 @@ if iptables -t mangle -S "$CHAIN_NAME" >/dev/null 2>&1; then
         log_pass "$CHAIN_NAME hooked in PREROUTING."
     else
         fail "$CHAIN_NAME NOT hooked in PREROUTING."
+    fi
+
+    if [ -n "$(find_rules iptables mangle "$CHAIN_NAME" "-p udp .*--dport 53 .*-j RETURN( |$)")" ] \
+        && [ -n "$(find_rules iptables mangle "$CHAIN_NAME" "-p tcp .*--dport 53 .*-j RETURN( |$)")" ]; then
+        log_pass "$CHAIN_NAME bypasses DNS (TCP/UDP 53) in mangle."
+    else
+        fail "$CHAIN_NAME is missing DNS (TCP/UDP 53) RETURN rules."
+    fi
+
+    if [ -n "$(find_rules iptables nat PREROUTING "-p udp .*--dport 53 .*-j REDIRECT")" ] \
+        && [ -n "$(find_rules iptables nat PREROUTING "-p tcp .*--dport 53 .*-j REDIRECT")" ]; then
+        log_pass "LAN DNS REDIRECT (TCP/UDP 53 -> $TPROXY_DNS_PORT) hooked in nat PREROUTING."
+    else
+        fail "LAN DNS REDIRECT (TCP/UDP 53 -> $TPROXY_DNS_PORT) missing in nat PREROUTING."
     fi
 
     check_rule "$PRIO_TPROXY" "Fwmark $TPROXY_MARK -> Table $TPROXY_TABLE"

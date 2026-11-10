@@ -11,7 +11,7 @@
 # File Created: 2025-12-27 23:13:18
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-11-10 15:30:00
 ##
 
 set -o errexit -o nounset -o pipefail
@@ -97,63 +97,66 @@ if [ "$HAS_IF1" -eq 0 ] && [ "$HAS_IF2" -eq 0 ]; then
     exit 1
 fi
 
-# --- Connectivity check ----------------------------------------------------
-# An uplink that fails the probe keeps its own table/rules (so it stays
-# reachable for debugging) but is excluded from the main default route.
-IF1_UP=0
-IF2_UP=0
-if [ "$HAS_IF1" -eq 1 ]; then
-    log_info "Verifying connectivity for $IF1 via $GW1..."
-    if check_connectivity "$IF1" "$GW1"; then
-        log_info "$IF1 is UP"
-        IF1_UP=1
-    else
-        log_warn "$IF1 failed connectivity check; excluding it from the default route."
-    fi
-fi
-if [ "$HAS_IF2" -eq 1 ]; then
-    log_info "Verifying connectivity for $IF2 via $GW2..."
-    if check_connectivity "$IF2" "$GW2"; then
-        log_info "$IF2 is UP"
-        IF2_UP=1
-    else
-        log_warn "$IF2 failed connectivity check; excluding it from the default route."
-    fi
+LAN_SUBNET=""
+if [ -n "${LAN_IF:-}" ] && [ "$LAN_IF" != "$IF1" ] && [ "$LAN_IF" != "${IF2:-}" ]; then
+    LAN_SUBNET=$(get_subnet "$LAN_IF")
 fi
 
 # --- Per-uplink routing tables ---------------------------------------------
+# Configure per-uplink tables and policy rules BEFORE running connectivity
+# probes so that interface/source-bound probes never hit a stale gateway left
+# in $TABLE1 / $TABLE2 from an earlier DHCP lease.
 log_info "Flushing old routing tables..."
 ip route flush table "$TABLE1" 2>/dev/null || true
 ip route flush table "$TABLE2" 2>/dev/null || true
+
+# Host routes to the gateways, required when a gateway lies outside the
+# on-link CIDR (e.g. /32 leases or IF1_GW_FALLBACK) and by nexthops below.
+if [ "$HAS_IF1" -eq 1 ]; then
+    ip route replace "$GW1" dev "$IF1" src "$IP1" 2>/dev/null || true
+fi
+if [ "$HAS_IF2" -eq 1 ]; then
+    ip route replace "$GW2" dev "$IF2" src "$IP2" 2>/dev/null || true
+fi
 
 # Each table holds the on-link subnets (so local peers stay reachable) plus a
 # default route via its own uplink; src pins the correct source address.
 if [ "$HAS_IF1" -eq 1 ]; then
     log_info "Configuring route table $TABLE1..."
+    ip route replace "$GW1" dev "$IF1" src "$IP1" table "$TABLE1" 2>/dev/null || true
     [ -n "$SUBNET1" ] && ip route replace "$SUBNET1" dev "$IF1" src "$IP1" table "$TABLE1"
     [ -n "$SUBNET2" ] && { ip route replace "$SUBNET2" dev "$IF2" table "$TABLE1" 2>/dev/null || true; }
+    [ -n "$LAN_SUBNET" ] && { ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$TABLE1" 2>/dev/null || true; }
     ip route replace default via "$GW1" dev "$IF1" src "$IP1" table "$TABLE1"
 fi
 if [ "$HAS_IF2" -eq 1 ]; then
     log_info "Configuring route table $TABLE2..."
+    ip route replace "$GW2" dev "$IF2" src "$IP2" table "$TABLE2" 2>/dev/null || true
     [ -n "$SUBNET1" ] && { ip route replace "$SUBNET1" dev "$IF1" table "$TABLE2" 2>/dev/null || true; }
     [ -n "$SUBNET2" ] && ip route replace "$SUBNET2" dev "$IF2" src "$IP2" table "$TABLE2"
+    [ -n "$LAN_SUBNET" ] && { ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$TABLE2" 2>/dev/null || true; }
     ip route replace default via "$GW2" dev "$IF2" src "$IP2" table "$TABLE2"
 fi
 
-# --- Source-based policy rules ---------------------------------------------
-log_info "Refreshing source policy rules..."
-# Delete by priority so a changed IP never leaves a stale rule behind.
-while ip rule del priority "$PRIO_SRC1" 2>/dev/null; do :; done
-while ip rule del priority "$PRIO_SRC2" 2>/dev/null; do :; done
+# --- Source & fwmark policy rules ------------------------------------------
+log_info "Refreshing policy routing rules..."
+# Delete by priority AND by target table so changing IP, subnet, or PRIO_* in
+# /etc/faure/config.sh never leaves stale rules behind.
+for prio in "$PRIO_MARK1" "$PRIO_MARK2" "$PRIO_SRC1" "$PRIO_SRC2"; do
+    while ip rule del priority "$prio" 2>/dev/null; do :; done
+done
+for tbl in "$TABLE1" "$TABLE2"; do
+    while ip rule del lookup "$tbl" 2>/dev/null; do :; done
+done
 
 if [ "$HAS_IF1" -eq 1 ]; then
     ip rule add from "$IP1" table "$TABLE1" priority "$PRIO_SRC1"
 fi
 if [ "$HAS_IF2" -eq 1 ]; then
     ip rule add from "$IP2" table "$TABLE2" priority "$PRIO_SRC2"
-    # Anything sourced from the $IF2 subnet must also leave via $IF2.
-    if [ -n "$SUBNET2" ]; then
+    # Anything sourced from a dedicated $IF2 subnet must also leave via $IF2,
+    # unless $SUBNET2 shares the LAN or primary uplink subnet.
+    if [ -n "$SUBNET2" ] && [ "$SUBNET2" != "${SUBNET1:-}" ] && [ "$SUBNET2" != "${LAN_NET:-}" ]; then
         ip rule add from "$SUBNET2" table "$TABLE2" priority "$PRIO_SRC2"
     fi
 fi
@@ -162,7 +165,15 @@ fi
 log_info "Configuring connection marking..."
 iptables -t mangle -N MULTIPATH_MARK 2>/dev/null || true
 iptables -t mangle -F MULTIPATH_MARK
-iptables -t mangle -A MULTIPATH_MARK -j CONNMARK --restore-mark
+iptables -t mangle -A MULTIPATH_MARK -m connmark ! --mark 0 -j CONNMARK --restore-mark
+
+# Flows already marked in conntrack (including LAN replies to WAN-inbound
+# connections) are done here; ACCEPT also keeps them out of TProxy and avoids
+# re-saving the connmark on every packet.
+iptables -t mangle -A MULTIPATH_MARK -m mark --mark "$MARK1" -j ACCEPT
+if [ "$HAS_IF2" -eq 1 ]; then
+    iptables -t mangle -A MULTIPATH_MARK -m mark --mark "$MARK2" -j ACCEPT
+fi
 
 # Bypass LAN-sourced traffic FIRST so it never gets stamped with a WAN mark.
 # Critical when LAN_IF is also a WAN uplink (one-NIC / shared NIC): otherwise
@@ -188,17 +199,41 @@ fi
 while iptables -t mangle -D PREROUTING -j MULTIPATH_MARK 2>/dev/null; do :; done
 iptables -t mangle -I PREROUTING 1 -j MULTIPATH_MARK
 
-# Restore the connmark for locally generated packets too, so the router's own
-# replies to WAN-inbound connections leave via the uplink they arrived on
-# (otherwise upstream RPF may drop them).
+# Restore a non-zero connmark for locally generated packets too, so the
+# router's own replies to WAN-inbound connections leave via the uplink they
+# arrived on (otherwise upstream RPF may drop them) without clobbering SO_MARK
+# on locally originated sockets (e.g. Mihomo routing-mark) whose connmark is 0.
 while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
-iptables -t mangle -A OUTPUT -j CONNMARK --restore-mark
+while iptables -t mangle -D OUTPUT -m connmark ! --mark 0 -j CONNMARK --restore-mark 2>/dev/null; do :; done
+iptables -t mangle -A OUTPUT -m connmark ! --mark 0 -j CONNMARK --restore-mark
 
-while ip rule del priority "$PRIO_MARK1" 2>/dev/null; do :; done
-while ip rule del priority "$PRIO_MARK2" 2>/dev/null; do :; done
 ip rule add fwmark "$MARK1" table "$TABLE1" priority "$PRIO_MARK1"
 if [ "$HAS_IF2" -eq 1 ]; then
     ip rule add fwmark "$MARK2" table "$TABLE2" priority "$PRIO_MARK2"
+fi
+
+# --- Connectivity check ----------------------------------------------------
+# An uplink that fails the probe keeps its own table/rules (so it stays
+# reachable for debugging) but is excluded from the main default route.
+IF1_UP=0
+IF2_UP=0
+if [ "$HAS_IF1" -eq 1 ]; then
+    log_info "Verifying connectivity for $IF1 via $GW1..."
+    if check_connectivity "$IF1" "$GW1"; then
+        log_info "$IF1 is UP"
+        IF1_UP=1
+    else
+        log_warn "$IF1 failed connectivity check; excluding it from the default route."
+    fi
+fi
+if [ "$HAS_IF2" -eq 1 ]; then
+    log_info "Verifying connectivity for $IF2 via $GW2..."
+    if check_connectivity "$IF2" "$GW2"; then
+        log_info "$IF2 is UP"
+        IF2_UP=1
+    else
+        log_warn "$IF2 failed connectivity check; excluding it from the default route."
+    fi
 fi
 
 # --- Main routing table ----------------------------------------------------
@@ -224,14 +259,6 @@ while IFS= read -r route; do
     fi
     ip route del "${del_spec[@]}" 2>/dev/null || true
 done < <(ip -o -4 route show default 2>/dev/null || true)
-
-# Host routes to the gateways, required by the nexthop entries below.
-if [ "$HAS_IF1" -eq 1 ]; then
-    ip route replace "$GW1" dev "$IF1" 2>/dev/null || true
-fi
-if [ "$HAS_IF2" -eq 1 ]; then
-    ip route replace "$GW2" dev "$IF2" 2>/dev/null || true
-fi
 
 # MULTIPATH_MODE only matters when BOTH uplinks are UP; otherwise the lone
 # healthy uplink is used. `replace` keeps re-runs idempotent.
@@ -272,21 +299,32 @@ elif [ "$HAS_IF2" -eq 1 ]; then
 fi
 
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || log_warn "Failed to enable IP forwarding via sysctl"
+sysctl -w net.ipv4.fib_multipath_hash_policy=1 >/dev/null 2>&1 || true
+sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.default.rp_filter=2 >/dev/null 2>&1 || true
+for iface in "${CONFIGURED_UPLINKS[@]}"; do
+    [ -d "/proc/sys/net/ipv4/conf/$iface" ] \
+        && sysctl -w "net.ipv4.conf.$iface.rp_filter=2" >/dev/null 2>&1 || true
+done
 
 # --- NAT ---------------------------------------------------------------------
 # Covers every configured uplink (not just the active ones) so a secondary
 # uplink that comes back between monitor runs is masqueraded right away.
+# Tagged with a comment so changing IF1/IF2 (or disabling IF2) cleans up
+# stale MASQUERADE rules without touching Docker's rules.
+MASQ_RULE_TAG="faure-multipath-masq"
 log_info "Configuring NAT..."
+delete_rules iptables nat POSTROUTING "--comment \"?${MASQ_RULE_TAG}\"?( |$)"
 for iface in "${CONFIGURED_UPLINKS[@]}"; do
     while iptables -t nat -D POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null; do :; done
-    iptables -t nat -A POSTROUTING -o "$iface" -j MASQUERADE
+    iptables -t nat -A POSTROUTING -o "$iface" -m comment --comment "$MASQ_RULE_TAG" -j MASQUERADE
 done
 
 # --- Tethering / hotspot detection bypass ----------------------------------
-# Re-applied on every run so TTL_BYPASS_* changes take effect on the next
-# setup/monitor cycle; inactive uplinks are included so disabling the
-# feature also clears them.
+# Re-applied on every run so TTL_BYPASS_* or interface changes take effect on
+# the next setup/monitor cycle; clear all first so a disabled IF2 leaves no
+# stale rule behind.
 log_info "Applying TTL/Hop-Limit bypass on configured uplinks..."
+clear_ttl_bypass --all
 for iface in "${CONFIGURED_UPLINKS[@]}"; do
     apply_ttl_bypass "$iface"
 done

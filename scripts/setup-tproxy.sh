@@ -11,7 +11,7 @@
 # File Created: 2025-03-19 14:32:47
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-11-10 15:30:00
 ##
 #
 # Docker compatibility notes:
@@ -152,8 +152,14 @@ setup_tproxy_chain() {
         iptables -t mangle -A "$CHAIN_NAME" -d "$net" -j RETURN
     done
 
-    log_info "Configuring TPROXY rules for TCP/UDP on port $TPROXY_PORT..."
+    # Bypass DNS queries here so they fall through to nat/PREROUTING REDIRECT
+    # (-> $TPROXY_DNS_PORT) without having a TPROXY socket attached in mangle.
     local proto
+    for proto in udp tcp; do
+        iptables -t mangle -A "$CHAIN_NAME" -p "$proto" --dport 53 -j RETURN
+    done
+
+    log_info "Configuring TPROXY rules for TCP/UDP on port $TPROXY_PORT..."
     # TPROXY sets the whole fwmark itself (no mask = 0xffffffff), so the
     # exact-match `ip rule fwmark` below hits without a separate MARK rule.
     for proto in tcp udp; do

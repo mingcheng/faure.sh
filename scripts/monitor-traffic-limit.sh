@@ -24,7 +24,7 @@
 # Author: mingcheng <mingcheng@apache.org>
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-06 19:30:00
+# Last Modified: 2026-11-10 15:30:00
 ##
 
 set -u
@@ -84,12 +84,18 @@ get_bytes() {
 get_vnstat_bytes() {
     command -v vnstat >/dev/null 2>&1 || return 1
 
-    local json bytes
-    # vnStat 2.x JSON (jsonversion 2) reports plain bytes.
+    local json bytes month
+    month=$(date +%Y-%m)
+    # vnStat 2.x JSON (jsonversion 2) reports plain bytes. When the interface
+    # is tracked in JSON but has no entry for the new month yet, report 0
+    # rather than falling through to --oneline (which may still show last month).
     if command -v jq >/dev/null 2>&1 && json=$(LC_ALL=C vnstat --json m -i "$IFACE" 2>/dev/null); then
         bytes=$(jq -r --argjson y "$(date +%Y)" --argjson m "$(date +%-m)" '
-            .interfaces[0].traffic.month[]?
-            | select(.date.year == $y and .date.month == $m) | .rx + .tx
+            if (.interfaces[0].traffic.month | type) == "array" then
+                ([.interfaces[0].traffic.month[] | select(.date.year == $y and .date.month == $m) | .rx + .tx] | add) // 0
+            else
+                empty
+            end
         ' <<<"$json" 2>/dev/null)
         if [[ $bytes =~ ^[0-9]+$ ]]; then
             echo "$bytes"
@@ -97,19 +103,23 @@ get_vnstat_bytes() {
         fi
     fi
 
-    # Fallback: --oneline field 11 is the current month's total, e.g. "10.50 GiB".
+    # Fallback: --oneline field 8 is the month (YYYY-MM) and field 11 is that
+    # month's total, e.g. "10.50 GiB".
     local output
     output=$(LC_ALL=C vnstat -i "$IFACE" --oneline 2>/dev/null) || return 1
     [ -n "$output" ] || return 1
-    echo "$output" | cut -d';' -f11 | awk '
-        {
-            v = $1; u = $2
+    bytes=$(awk -F';' -v m="$month" '
+        $8 == m && $11 ~ /^[0-9]/ {
+            split($11, a, " ")
+            v = a[1]; u = a[2]
             if (u == "KiB") v *= 1024; else if (u == "MiB") v *= 1024^2
             else if (u == "GiB") v *= 1024^3; else if (u == "TiB") v *= 1024^4
             else if (u == "KB") v *= 1000; else if (u == "MB") v *= 1000^2
             else if (u == "GB") v *= 1000^3; else if (u == "TB") v *= 1000^4
             printf "%.0f\n", v
-        }'
+        }' <<<"$output")
+    [[ $bytes =~ ^[0-9]+$ ]] || return 1
+    echo "$bytes"
 }
 
 # Docker compatibility: these rules are intentionally inserted at the TOP of
@@ -130,7 +140,10 @@ apply_block() {
 }
 
 block_interface() {
-    apply_block iptables || log_error "Failed to install IPv4 block rules for $IFACE."
+    if ! apply_block iptables; then
+        log_error "Failed to install IPv4 block rules for $IFACE."
+        return 1
+    fi
     # IPv6 is best-effort: skipped when ip6tables is absent or IPv6 is
     # disabled on the host (e.g. ipv6.disable=1).
     if command -v ip6tables >/dev/null 2>&1 && [ -d /proc/sys/net/ipv6 ]; then
@@ -213,8 +226,7 @@ LIMIT_BYTES=$((LIMIT_GB * BYTES_PER_GB))
 WARNING_BYTES=$((LIMIT_BYTES * WARNING_PERCENT / 100))
 
 if [ "$ACCUMULATED_BYTES" -ge "$LIMIT_BYTES" ]; then
-    block_interface
-    if [ "$BLOCKED_STATUS" -eq 0 ]; then
+    if block_interface && [ "$BLOCKED_STATUS" -eq 0 ]; then
         log_warn "Limit exceeded ($CURRENT_USAGE_GB GB >= $LIMIT_GB GB). Blocked forwarding on $IFACE."
         BLOCKED_STATUS=1
         run_alert "BLOCK"

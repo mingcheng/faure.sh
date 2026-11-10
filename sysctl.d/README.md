@@ -18,6 +18,6 @@ Each key is set in exactly one file; keep it that way when adding parameters.
 ## Ordering pitfalls
 
 - systemd-sysctl applies files from `/etc/sysctl.d`, `/run/sysctl.d` and `/usr/lib/sysctl.d` in one pass, sorted by **file name**. Distribution defaults such as `/usr/lib/sysctl.d/50-default.conf` (`net.core.default_qdisc = fq_codel`) and `50-pid-max.conf` therefore override any of our `10-*`..`40-*` files. That is why `default_qdisc` lives in `50-traffic-optimization.conf`. `verify-kernel.sh` prints `also set in: …` for such conflicts.
-- `net.netfilter.nf_conntrack_*` keys only exist once the `nf_conntrack` module is loaded. [`../modules-load.d/faure.conf`](../modules-load.d/faure.conf) loads it before systemd-sysctl runs; without it these keys are silently skipped at boot.
+- `net.netfilter.nf_conntrack_*` keys only exist once the `nf_conntrack` module is loaded, and `net.ipv4.tcp_congestion_control = bbr` requires `tcp_bbr`. [`../modules-load.d/faure.conf`](../modules-load.d/faure.conf) loads both before systemd-sysctl runs; without it these keys may be skipped at boot.
 
 When adding a new file here, also add it to the explicit uninstall list in the top-level [README.md](../README.md) (never use a glob).
