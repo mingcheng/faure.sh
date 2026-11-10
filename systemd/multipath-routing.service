@@ -7,7 +7,7 @@ Before=tproxy-routing.service
 [Service]
 Type=oneshot
 ExecStartPre=/bin/sleep 5
-ExecStart=/root/faure.sh/scripts/setup-multipath.sh
+ExecStart="/root/faure.sh/scripts/setup-multipath.sh"
 RemainAfterExit=yes
 
 [Install]

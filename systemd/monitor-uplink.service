@@ -5,4 +5,4 @@ After=network-online.target multipath-routing.service
 
 [Service]
 Type=oneshot
-ExecStart=/root/faure.sh/scripts/monitor-uplink.sh
+ExecStart="/root/faure.sh/scripts/monitor-uplink.sh"
