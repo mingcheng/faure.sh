@@ -11,7 +11,7 @@
 # File Created: 2025-12-31 10:33:40
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-11-10 15:30:00
+# Last Modified: 2026-12-05 23:00:00
 ##
 
 # Source configuration (defaults + optional /etc/faure override).
@@ -219,6 +219,94 @@ uplink_state() {
 }
 
 # --- iptables helpers -------------------------------------------------------
+
+# Comment tags for rules owned by faure.sh so cleanup never touches unrelated
+# rules (such as Docker's NAT / PREROUTING chains).
+FAURE_MULTIPATH_MASQ_TAG="faure-multipath-masq"
+FAURE_TPROXY_DNS_TAG="faure-tproxy-dns"
+
+# Delete IPv4 main-table default routes that egress through any of the given
+# interfaces (directly or as a multipath nexthop), preserving default routes
+# on unmanaged interfaces.
+# Usage: delete_managed_default_routes <iface>...
+delete_managed_default_routes() {
+    local iface managed_re="" managed_dev_re metric_re dev_re route
+    local -a del_spec=()
+    for iface in "$@"; do
+        [ -n "$iface" ] || continue
+        [ -z "$managed_re" ] || managed_re+="|"
+        managed_re+="${iface//./\\.}"
+    done
+    [ -n "$managed_re" ] || return 0
+
+    managed_dev_re="(^|[[:space:]])dev[[:space:]]+(${managed_re})([[:space:]]|$)"
+    metric_re="metric[[:space:]]+([0-9]+)"
+    dev_re="dev[[:space:]]+([^[:space:]]+)"
+
+    # `ip -o` folds multipath nexthops onto one line. Delete by a minimal
+    # selector (prefix + dev + metric) since the full line is not valid input.
+    while IFS= read -r route; do
+        [[ $route =~ $managed_dev_re ]] || continue
+        del_spec=(default)
+        if [[ $route != *nexthop* && $route =~ $dev_re ]]; then
+            del_spec+=(dev "${BASH_REMATCH[1]}")
+        fi
+        if [[ $route =~ $metric_re ]]; then
+            del_spec+=(metric "${BASH_REMATCH[1]}")
+        fi
+        ip -4 route del "${del_spec[@]}" 2>/dev/null || true
+    done < <(ip -o -4 route show default 2>/dev/null || true)
+}
+
+# Remove TProxy firewall rules, policy routing rules, and routing table.
+# Docker-safe: only touches our namespaced chain and tagged/scoped DNS rules.
+cleanup_tproxy_firewall() {
+    local proto chain_re
+
+    log_info "Cleaning up existing TPROXY firewall rules..."
+
+    # Detach our chain from PREROUTING whatever its matchers were.
+    if [ -n "${CHAIN_NAME:-}" ]; then
+        chain_re="${CHAIN_NAME//./\\.}"
+        delete_rules iptables mangle PREROUTING "-j ${chain_re}( |$)"
+        iptables -t mangle -F "$CHAIN_NAME" 2>/dev/null || true
+        iptables -t mangle -X "$CHAIN_NAME" 2>/dev/null || true
+    fi
+
+    # Routing rules / table.
+    while ip rule del priority "$PRIO_TPROXY" 2>/dev/null; do :; done
+    while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
+    while ip rule del lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
+    ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
+
+    # NAT DNS redirect (scoped, so Docker rules are unaffected).
+    delete_rules iptables nat PREROUTING "--comment \"?${FAURE_TPROXY_DNS_TAG}\"?( |$)"
+    # Legacy untagged rules from older versions of setup-tproxy.sh.
+    if [ -n "${LAN_IF:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${TPROXY_DNS_PORT:-}" ]; then
+        for proto in udp tcp; do
+            while iptables -t nat -D PREROUTING -i "$LAN_IF" -s "$LAN_NET" -p "$proto" --dport 53 \
+                -j REDIRECT --to-ports "$TPROXY_DNS_PORT" 2>/dev/null; do :; done
+        done
+    fi
+
+    log_info "Cleanup completed."
+}
+
+# Remove FORWARD DROP rules installed by monitor-traffic-limit.sh for <iface>.
+# IPv6 cleanup is best-effort.
+# Usage: clear_traffic_limit_block <iface>
+clear_traffic_limit_block() {
+    local iface=${1:-} cmd removed=0
+    [ -n "$iface" ] || return 0
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        while "$cmd" -D FORWARD -i "$iface" -j DROP 2>/dev/null; do removed=1; done
+        while "$cmd" -D FORWARD -o "$iface" -j DROP 2>/dev/null; do removed=1; done
+    done
+    if [ "$removed" -eq 1 ]; then
+        log_info "Removed traffic-limit FORWARD block rules on $iface."
+    fi
+}
 
 # Print the rules of <table>/<chain> (iptables -S form) matching <ERE>.
 # Prints nothing if the tool is missing or nothing matches.

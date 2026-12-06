@@ -6,7 +6,7 @@
 #
 # File: regression.sh
 # Author: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-11-10 15:30:00
+# Last Modified: 2026-12-05 23:00:00
 #
 # Only source guarded scripts and exercise functions with command mocks.
 # Never invoke the installer, setup or monitor entrypoints here.
@@ -16,7 +16,7 @@ set -o errexit -o nounset -o pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR=$(mktemp -d)
-trap 'rm -f "$TEST_DIR/config" "$TEST_DIR/calls" "$TEST_DIR/output" "$TEST_DIR/rules" "$TEST_DIR/rules-next"; rmdir "$TEST_DIR"' EXIT
+trap 'rm -rf "$TEST_DIR/netplan"; rm -f "$TEST_DIR/config" "$TEST_DIR/calls" "$TEST_DIR/output" "$TEST_DIR/rules" "$TEST_DIR/rules-next" "$TEST_DIR/uplink_status"; rmdir "$TEST_DIR"' EXIT
 export FAURE_CONFIG="$TEST_DIR/config"
 export IF1=wan0 IF2=wan1 LAN_IF=wan0
 export TPROXY_PORT=8848 TPROXY_DNS_PORT=53
@@ -510,6 +510,265 @@ test_systemd_path_escaping() (
         "$(render_systemd_unit '/srv/faure with spaces' "$ROOT_DIR/systemd/monitor-uplink.service" | grep '^ExecStart=')"
 )
 
+test_delete_managed_default_routes() (
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "-o -4 route show default")
+                printf '%s\n' \
+                    'default scope global nexthop via 192.0.2.1 dev wan0 weight 1 nexthop via 198.51.100.1 dev wan1 weight 2' \
+                    'default via 192.0.2.1 dev wan0 proto static metric 100' \
+                    'default via 203.0.113.1 dev eth9 proto dhcp metric 50'
+                ;;
+            "-4 route del "*) return 0 ;;
+            *) return 99 ;;
+        esac
+    }
+    delete_managed_default_routes wan0 wan1
+    assert_calls "ip -4 route del default" 2
+    assert_calls "ip -4 route del default dev wan0 metric 100" 1
+    assert_calls "eth9" 0
+)
+
+test_disable_tproxy() (
+    # shellcheck source=../scripts/disable-tproxy.sh
+    source "$ROOT_DIR/scripts/disable-tproxy.sh"
+    mock_firewall
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        [[ $* == "route flush table "* ]]
+    }
+    printf '%s\n' \
+        '-A PREROUTING -j DOCKER' \
+        '-A PREROUTING -i wan0 -m comment --comment "faure-tproxy-dns" -j REDIRECT' >"$TEST_DIR/rules"
+    disable_tproxy >/dev/null
+    assert_equal '-A PREROUTING -j DOCKER' "$(cat "$TEST_DIR/rules")"
+    assert_calls "iptables -t mangle -F $CHAIN_NAME" 1
+    assert_calls "iptables -t mangle -X $CHAIN_NAME" 1
+    assert_calls "ip rule del priority $PRIO_TPROXY" 1
+    assert_calls "ip rule del lookup $TPROXY_TABLE" 1
+    assert_calls "ip route flush table $TPROXY_TABLE" 1
+)
+
+test_disable_multipath_with_netplan() (
+    # shellcheck source=../scripts/disable-multipath.sh
+    source "$ROOT_DIR/scripts/disable-multipath.sh"
+    local netplan_dir="$TEST_DIR/netplan"
+    mkdir -p "$netplan_dir"
+    : >"$netplan_dir/90-multipath.yaml"
+    NETPLAN_DIR="$netplan_dir"
+    UPLINK_STATE_FILE="$TEST_DIR/uplink_status"
+    printf 'BOTH\n' >"$UPLINK_STATE_FILE"
+
+    iptables() {
+        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "-t mangle -S PREROUTING")
+                printf '%s\n' '-P PREROUTING ACCEPT' '-A PREROUTING -j MULTIPATH_MARK'
+                ;;
+            "-t nat -S POSTROUTING")
+                printf '%s\n' '-P POSTROUTING ACCEPT' \
+                    '-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE' \
+                    '-A POSTROUTING -o wan0 -m comment --comment faure-multipath-masq -j MASQUERADE'
+                ;;
+            "-t mangle -S POSTROUTING")
+                printf '%s\n' '-P POSTROUTING ACCEPT' \
+                    '-A POSTROUTING -o wan0 -j TTL --ttl-set 65'
+                ;;
+            "-t mangle -D OUTPUT "* | "-t nat -D POSTROUTING -o wan0 -j MASQUERADE" | "-t nat -D POSTROUTING -o wan1 -j MASQUERADE")
+                return 1
+                ;;
+            *) return 0 ;;
+        esac
+    }
+    ip6tables() {
+        printf 'ip6tables %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "-t mangle -S POSTROUTING")
+                printf '%s\n' '-P POSTROUTING ACCEPT' \
+                    '-A POSTROUTING -o wan0 -j HL --hl-set 65'
+                ;;
+            *) return 0 ;;
+        esac
+    }
+    netplan() {
+        printf 'netplan %s\n' "$*" >>"$TEST_DIR/calls"
+        NETPLAN_APPLIED=1
+        return 0
+    }
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "-4 -o addr show dev wan0") printf '%s\n' '2: wan0 inet 192.0.2.2/24 scope global wan0' ;;
+            "-4 -o addr show dev wan1") printf '%s\n' '3: wan1 inet 198.51.100.2/24 scope global wan1' ;;
+            "-4 route show default dev wan0") printf '%s\n' 'default via 192.0.2.1 dev wan0' ;;
+            "-4 route show default dev wan1") printf '%s\n' 'default via 198.51.100.1 dev wan1' ;;
+            "-o -4 route show default")
+                printf '%s\n' 'default scope global nexthop via 192.0.2.1 dev wan0 weight 1 nexthop via 198.51.100.1 dev wan1 weight 1'
+                ;;
+            "-4 route show default")
+                [ "${NETPLAN_APPLIED:-0}" -eq 1 ] && printf '%s\n' 'default via 192.0.2.1 dev wan0 proto static metric 100'
+                ;;
+            "rule del "*) return 1 ;;
+            "-4 route get "*) return 0 ;;
+            *) return 0 ;;
+        esac
+    }
+
+    disable_multipath 1 >/dev/null
+    assert_calls "iptables -t mangle -D PREROUTING -j MULTIPATH_MARK" 1
+    assert_calls "iptables -t mangle -F MULTIPATH_MARK" 1
+    assert_calls "iptables -t mangle -X MULTIPATH_MARK" 1
+    assert_calls "iptables -t nat -D POSTROUTING -o wan0 -m comment --comment faure-multipath-masq -j MASQUERADE" 1
+    assert_calls "docker0" 0
+    assert_calls "iptables -t mangle -D POSTROUTING -o wan0 -j TTL --ttl-set 65" 1
+    assert_calls "ip6tables -t mangle -D POSTROUTING -o wan0 -j HL --hl-set 65" 1
+    assert_calls "ip route flush table $TABLE1" 1
+    assert_calls "ip route flush table $TABLE2" 1
+    assert_calls "netplan apply" 1
+    assert_calls "ip -4 route replace default" 0
+    [ ! -e "$UPLINK_STATE_FILE" ]
+    rm -rf "$netplan_dir"
+)
+
+test_disable_multipath_fallback_and_single_nic() (
+    # shellcheck source=../scripts/disable-multipath.sh
+    source "$ROOT_DIR/scripts/disable-multipath.sh"
+    UPLINK_STATE_FILE="$TEST_DIR/uplink_status"
+
+    iptables() {
+        case "$3" in
+            -S) printf '%s\n' "-P $4 ACCEPT" ;;
+            -D) return 1 ;;
+            *) return 0 ;;
+        esac
+    }
+    ip6tables() {
+        case "$3" in
+            -S) printf '%s\n' "-P $4 ACCEPT" ;;
+            *) return 0 ;;
+        esac
+    }
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "-4 -o addr show dev wan0") [ -n "${IP1_ADDR:-}" ] && printf '2: wan0 inet %s/24 scope global wan0\n' "$IP1_ADDR" || return 0 ;;
+            "-4 -o addr show dev wan1") [ -n "${IP2_ADDR:-}" ] && printf '3: wan1 inet %s/24 scope global wan1\n' "$IP2_ADDR" || return 0 ;;
+            "-4 route show default dev wan0") [ -n "${GW1_MAIN:-}" ] && printf 'default via %s dev wan0\n' "$GW1_MAIN" || return 0 ;;
+            "-4 route show default dev wan1") return 0 ;;
+            "-4 route show table $TABLE1 default dev wan0") [ -n "${GW1_TBL:-}" ] && printf 'default via %s dev wan0\n' "$GW1_TBL" || return 0 ;;
+            "-4 route show table $TABLE2 default dev wan1") [ -n "${GW2_TBL:-}" ] && printf 'default via %s dev wan1\n' "$GW2_TBL" || return 0 ;;
+            "route get "* | "-4 route get "*) return 0 ;;
+            "-o -4 route show default") [ -n "${MAIN_DEFAULTS:-}" ] && printf '%s\n' "$MAIN_DEFAULTS" || return 0 ;;
+            "-4 route show default") [ -n "${MAIN_DEFAULTS:-}" ] && printf '%s\n' "$MAIN_DEFAULTS" || return 0 ;;
+            "rule del "*) return 1 ;;
+            *) return 0 ;;
+        esac
+    }
+
+    # Dual-WAN with non-.1 DHCP gateway in TABLE2 and --no-netplan.
+    IP1_ADDR="192.0.2.2" IP2_ADDR="192.168.42.50"
+    GW1_MAIN="192.0.2.1" GW2_TBL="192.168.42.129"
+    MAIN_DEFAULTS="default scope global nexthop via 192.0.2.1 dev wan0 weight 1 nexthop via 192.168.42.129 dev wan1 weight 1"
+    disable_multipath 0 >/dev/null
+    assert_calls "ip -4 route replace default via 192.0.2.1 dev wan0 src 192.0.2.2 metric 100" 1
+    assert_calls "ip -4 route replace default via 192.168.42.129 dev wan1 src 192.168.42.50 metric 200" 1
+
+    # One-NIC mode: never installs a wan1 route.
+    : >"$TEST_DIR/calls"
+    IF2=""
+    MAIN_DEFAULTS="default via 192.0.2.1 dev wan0 src 192.0.2.2"
+    disable_multipath 0 >/dev/null
+    assert_calls "ip -4 route replace default via 192.0.2.1 dev wan0 src 192.0.2.2 metric 100" 1
+    assert_calls "dev wan1" 0
+
+    # Existing OS-managed default route without multipath: left untouched.
+    : >"$TEST_DIR/calls"
+    MAIN_DEFAULTS="default via 192.0.2.1 dev wan0 proto static metric 100"
+    disable_multipath 0 >/dev/null
+    assert_calls "ip -4 route del default" 0
+    assert_calls "ip -4 route replace default" 0
+
+    # No IPs/gateways at all: still succeeds without error.
+    : >"$TEST_DIR/calls"
+    IP1_ADDR="" IP2_ADDR="" GW1_MAIN="" GW2_TBL="" MAIN_DEFAULTS=""
+    assert_status 0 disable_multipath 0
+)
+
+test_disable_network_services_and_blocks() (
+    # shellcheck source=../scripts/disable-network.sh
+    source "$ROOT_DIR/scripts/disable-network.sh"
+    systemctl() {
+        printf 'systemctl %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$1" in
+            show-environment) return 0 ;;
+            is-active)
+                case "$2" in
+                    monitor-uplink.timer | multipath-routing.service) printf 'active\n' ;;
+                    tproxy-routing.service)
+                        printf 'activating\n'
+                        return 3
+                        ;;
+                    *)
+                        printf 'inactive\n'
+                        return 3
+                        ;;
+                esac
+                ;;
+            is-enabled)
+                case "${3:-$2}" in
+                    monitor-uplink.timer | tproxy-routing.service | multipath-routing.service) return 0 ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            stop | disable) return 0 ;;
+            *) return 99 ;;
+        esac
+    }
+    stop_faure_services 1 >/dev/null
+    assert_calls "systemctl stop monitor-uplink.timer" 1
+    assert_calls "systemctl stop monitor-uplink.service" 0
+    assert_calls "systemctl stop tproxy-routing.service" 1
+    assert_calls "systemctl stop multipath-routing.service" 1
+    assert_calls "systemctl disable monitor-uplink.timer" 1
+    assert_calls "systemctl disable tproxy-routing.service" 1
+    assert_calls "systemctl disable multipath-routing.service" 1
+    assert_calls "systemctl disable monitor-uplink.service" 0
+    # Timer must be stopped before routing services.
+    local timer_line multipath_line
+    timer_line=$(grep -n 'systemctl stop monitor-uplink.timer' "$TEST_DIR/calls" | cut -d: -f1)
+    multipath_line=$(grep -n 'systemctl stop multipath-routing.service' "$TEST_DIR/calls" | cut -d: -f1)
+    [ "$timer_line" -lt "$multipath_line" ]
+
+    # --keep-enabled stops units without disabling them.
+    : >"$TEST_DIR/calls"
+    stop_faure_services 0 >/dev/null
+    assert_calls "systemctl stop " 3
+    assert_calls "systemctl disable " 0
+
+    # Traffic-limit FORWARD DROP cleanup (IPv4 + IPv6, respecting one-NIC mode).
+    : >"$TEST_DIR/calls"
+    iptables() {
+        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
+        return 1
+    }
+    ip6tables() {
+        printf 'ip6tables %s\n' "$*" >>"$TEST_DIR/calls"
+        return 1
+    }
+    clear_uplink_traffic_blocks >/dev/null
+    assert_calls "iptables -D FORWARD -i wan0 -j DROP" 1
+    assert_calls "iptables -D FORWARD -o wan0 -j DROP" 1
+    assert_calls "iptables -D FORWARD -i wan1 -j DROP" 1
+    assert_calls "ip6tables -D FORWARD -o wan1 -j DROP" 1
+
+    : >"$TEST_DIR/calls"
+    IF2=""
+    clear_uplink_traffic_blocks >/dev/null
+    assert_calls "iptables -D FORWARD -i wan0 -j DROP" 1
+    assert_calls "wan1" 0
+)
+
 tests=(
     test_config_precedence
     test_single_uplink
@@ -539,6 +798,11 @@ tests=(
     test_tproxy_disabled_or_active
     test_routing_restart_failures
     test_systemd_path_escaping
+    test_delete_managed_default_routes
+    test_disable_tproxy
+    test_disable_multipath_with_netplan
+    test_disable_multipath_fallback_and_single_nic
+    test_disable_network_services_and_blocks
 )
 
 for test in "${tests[@]}"; do

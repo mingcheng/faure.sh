@@ -174,7 +174,7 @@ For a 4G/5G uplink, schedule the traffic monitor via cron or a systemd timer. Th
 ### Uninstall
 
 ```bash
-sudo systemctl disable --now multipath-routing.service tproxy-routing.service monitor-uplink.timer
+sudo ./scripts/disable-network.sh
 sudo rm -f /etc/systemd/system/{multipath-routing,tproxy-routing,monitor-uplink}.service /etc/systemd/system/monitor-uplink.timer
 # only the files installed by faure.sh -- do NOT glob, distros ship their own 10-*/99-* files
 sudo rm -f /etc/sysctl.d/{10-custom-kernel-bbr,10-custom-kernel-forward,10-custom-kernel-ipv6,20-network-performance,30-security,40-system-optimization,50-traffic-optimization,99-multipath}.conf
@@ -225,10 +225,12 @@ Health probes never replace existing host routes. Temporary routes are removed o
 * **`scripts/config.sh`**: Default configuration file. **Do not edit** — override values from `/etc/faure/config.sh` instead.
 * **`/etc/faure/config.sh`**: User-owned override file, generated on first install and preserved on upgrades.
 * **`scripts/monitor-uplink.sh`**: The brain of the operation. Monitors WAN health and triggers routing updates.
-* **`scripts/setup-multipath.sh`**: Configures routing tables (100/101), nexthops, and connection marking.
-* **`scripts/setup-tproxy.sh`**: Manages TProxy firewall rules and chains.
+* **`scripts/setup-multipath.sh`** / **`scripts/disable-multipath.sh`**: Configures and tears down routing tables (100/101), nexthops, connection marking, NAT masquerading, TTL bypass, and default routing.
+* **`scripts/setup-tproxy.sh`** / **`scripts/disable-tproxy.sh`**: Installs and removes TProxy firewall rules, DNS redirects, and policy routing.
+* **`scripts/disable-network.sh`**: Stops/disables `faure.sh` systemd units, tears down TProxy, multipath, and traffic-limit blocks, and restores the default network configuration without rebooting.
 * **`scripts/utils.sh`**: Shared library for logging and network helper functions (also responsible for sourcing the override config).
 * **`scripts/verify-network.sh`** / **`scripts/verify-kernel.sh`**: Standalone verifiers for routing/iptables state and for `sysctl.d/` parameters, respectively.
+* **`nixos/`**: Declarative NixOS module and QEMU VM disk image builder (`qcow2` / `raw`) with native Mihomo and AdGuard Home integration (see [nixos/README.md](nixos/README.md)).
 
 ## 🛠 Troubleshooting
 
@@ -239,7 +241,7 @@ Health probes never replace existing host routes. Temporary routes are removed o
 | Default route disappears after USB modem reconnects | The `monitor-uplink.timer` should restore it within 5 min. Trigger it immediately with `sudo systemctl start monitor-uplink.service`.                                                                                                                                                              |
 | Carrier still throttles tethered traffic            | Verify the egress rule with `sudo iptables -t mangle -S POSTROUTING \| grep TTL` and `sudo ip6tables -t mangle -S POSTROUTING \| grep HL`. Try `TTL_BYPASS_VALUE=64` (some carriers expect the iOS profile). Confirm with `tcpdump -i <wan> -n -v 'ip[8]=<value>'`.                                |
 | Override file is being ignored                      | Confirm the path is one of `$FAURE_CONFIG`, `/etc/faure/config.sh`, `/etc/default/faure` and that it `export`s the variables. Run `bash -x scripts/config.sh` to trace.                                                                                                                            |
-| Need to roll back routing changes                   | `sudo systemctl stop tproxy-routing.service multipath-routing.service` and reboot, or flush manually with `ip route flush table 100 && ip route flush table 101`.                                                                                                                                  |
+| Need to roll back routing changes                   | Run `sudo ./scripts/disable-network.sh` to stop/disable the services, remove all TProxy/multipath/TTL/traffic-limit rules, and restore default routing (or run `disable-tproxy.sh` / `disable-multipath.sh` individually).                                                                         |
 
 ## License
 

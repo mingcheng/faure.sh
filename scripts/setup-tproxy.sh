@@ -11,7 +11,7 @@
 # File Created: 2025-03-19 14:32:47
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-11-10 15:30:00
+# Last Modified: 2026-12-05 23:00:00
 ##
 #
 # Docker compatibility notes:
@@ -105,31 +105,10 @@ check_listeners() {
 # Docker's DOCKER / DOCKER-USER / DOCKER-ISOLATION-* chains are never flushed.
 # Rules are matched by their target / comment rather than by the current
 # LAN_IF / LAN_NET, so changing those settings leaves nothing stale behind.
-DNS_RULE_TAG="faure-tproxy-dns"
+DNS_RULE_TAG="$FAURE_TPROXY_DNS_TAG"
 
 cleanup_firewall() {
-    log_info "Cleaning up existing TPROXY firewall rules..."
-
-    # Detach our chain from PREROUTING whatever its matchers were.
-    delete_rules iptables mangle PREROUTING "-j ${CHAIN_NAME}( |$)"
-    iptables -t mangle -F "$CHAIN_NAME" 2>/dev/null || true
-    iptables -t mangle -X "$CHAIN_NAME" 2>/dev/null || true
-
-    # Routing rules / table.
-    while ip rule del priority "$PRIO_TPROXY" 2>/dev/null; do :; done
-    while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
-    ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
-
-    # NAT DNS redirect (scoped, so Docker rules are unaffected).
-    delete_rules iptables nat PREROUTING "--comment \"?${DNS_RULE_TAG}\"?( |$)"
-    # Legacy untagged rules from older versions of this script.
-    local proto
-    for proto in udp tcp; do
-        while iptables -t nat -D PREROUTING -i "$LAN_IF" -s "$LAN_NET" -p "$proto" --dport 53 \
-            -j REDIRECT --to-ports "$TPROXY_DNS_PORT" 2>/dev/null; do :; done
-    done
-
-    log_info "Cleanup completed."
+    cleanup_tproxy_firewall
 }
 
 # --- Setup -----------------------------------------------------------------

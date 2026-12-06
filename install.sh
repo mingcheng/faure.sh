@@ -15,7 +15,7 @@
 # File Created: 2025-12-28 16:31:58
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-12-05 23:00:00
 ##
 
 # Exit immediately if a command exits with a non-zero status, if an undefined variable is used, or if any command in a pipeline fails.
@@ -80,7 +80,7 @@ main() {
     for path in \
         "$PROJECT_DIR"/sysctl.d/*.conf \
         "$PROJECT_DIR"/modules-load.d/*.conf \
-        "$PROJECT_DIR"/scripts/{config,utils,setup-multipath,setup-tproxy,monitor-uplink}.sh \
+        "$PROJECT_DIR"/scripts/{config,utils,setup-multipath,setup-tproxy,disable-multipath,disable-tproxy,disable-network,monitor-uplink}.sh \
         "$PROJECT_DIR"/systemd/monitor-uplink.service; do
         if [ ! -f "$path" ]; then
             log_error "Required project file not found: $path"

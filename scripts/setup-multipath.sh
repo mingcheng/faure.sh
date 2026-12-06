@@ -11,7 +11,7 @@
 # File Created: 2025-12-27 23:13:18
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-11-10 15:30:00
+# Last Modified: 2026-12-05 23:00:00
 ##
 
 set -o errexit -o nounset -o pipefail
@@ -240,25 +240,7 @@ fi
 log_info "Updating main routing table..."
 # Only remove default routes that egress through $IF1 / $IF2 (directly or as
 # a multipath nexthop); defaults via unmanaged NICs are preserved on purpose.
-MANAGED_RE="${IF1//./\\.}"
-[ "$IF2_CONFIGURED" -eq 1 ] && MANAGED_RE+="|${IF2//./\\.}"
-MANAGED_DEV_RE="(^|[[:space:]])dev[[:space:]]+(${MANAGED_RE})([[:space:]]|$)"
-METRIC_RE="metric[[:space:]]+([0-9]+)"
-DEV_RE="dev[[:space:]]+([^[:space:]]+)"
-
-# `ip -o` folds multipath nexthops onto one line. Delete by a minimal
-# selector (prefix + dev + metric) since the full line is not valid input.
-while IFS= read -r route; do
-    [[ $route =~ $MANAGED_DEV_RE ]] || continue
-    del_spec=(default)
-    if [[ $route != *nexthop* && $route =~ $DEV_RE ]]; then
-        del_spec+=(dev "${BASH_REMATCH[1]}")
-    fi
-    if [[ $route =~ $METRIC_RE ]]; then
-        del_spec+=(metric "${BASH_REMATCH[1]}")
-    fi
-    ip route del "${del_spec[@]}" 2>/dev/null || true
-done < <(ip -o -4 route show default 2>/dev/null || true)
+delete_managed_default_routes "${CONFIGURED_UPLINKS[@]}"
 
 # MULTIPATH_MODE only matters when BOTH uplinks are UP; otherwise the lone
 # healthy uplink is used. `replace` keeps re-runs idempotent.
@@ -311,7 +293,7 @@ done
 # uplink that comes back between monitor runs is masqueraded right away.
 # Tagged with a comment so changing IF1/IF2 (or disabling IF2) cleans up
 # stale MASQUERADE rules without touching Docker's rules.
-MASQ_RULE_TAG="faure-multipath-masq"
+MASQ_RULE_TAG="$FAURE_MULTIPATH_MASQ_TAG"
 log_info "Configuring NAT..."
 delete_rules iptables nat POSTROUTING "--comment \"?${MASQ_RULE_TAG}\"?( |$)"
 for iface in "${CONFIGURED_UPLINKS[@]}"; do
