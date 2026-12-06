@@ -1,5 +1,8 @@
 # Scripts Directory
 
+For installation and everyday use, start with the [English guide](../README.md)
+or [简体中文指南](../README_CN.md). This page is the detailed configuration and script reference.
+
 Bash helpers for a Debian/Ubuntu IPv4 gateway: dual-WAN routing, native
 nftables TProxy, DNS redirection, TTL/Hop-Limit normalization and traffic quotas.
 Configuration and shared helpers live in this directory; systemd units live in
