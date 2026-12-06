@@ -1,5 +1,7 @@
 # Faure.sh
 
+English | [简体中文](README_CN.md)
+
 **Robust Dual-WAN Load Balancing & Transparent Proxy Solution.** `faure.sh` transforms a Debian/Ubuntu server into a high-availability gateway. It automates Dual-WAN load balancing, transparent proxying (TProxy), and network optimization with self-healing capabilities.
 
 ![Architecture](./assets/route-arch.png)

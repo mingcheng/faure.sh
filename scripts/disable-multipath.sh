@@ -12,7 +12,7 @@
 # File Created: 2026-12-05 23:00:00
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-06
+# Last Modified: 2026-12-07
 ##
 #
 # Docker compatibility notes:
@@ -121,6 +121,7 @@ restore_default_routes() {
     local -a uplinks=("$@")
     local restored=0
 
+    # Drain route listings: grep -q can SIGPIPE ip and fail under pipefail.
     if [ "$use_netplan" -eq 1 ] && has_netplan_config; then
         log_info "Restoring default routing via netplan..."
         delete_managed_default_routes "${uplinks[@]}"
@@ -129,7 +130,7 @@ restore_default_routes() {
             cleanup_gateway_host_route "$IF2" "$gw2" "$ip2"
         fi
         if netplan apply; then
-            if ip -4 route show default 2>/dev/null | grep -q '^default'; then
+            if ip -4 route show default 2>/dev/null | grep '^default' >/dev/null; then
                 log_info "Default routing restored via netplan."
                 return 0
             fi
@@ -138,7 +139,7 @@ restore_default_routes() {
             log_warn "netplan apply failed; installing fallback default route."
         fi
     elif ! has_managed_non_os_default "${uplinks[@]}" \
-        && ip -4 route show default 2>/dev/null | grep -q '^default'; then
+        && ip -4 route show default 2>/dev/null | grep '^default' >/dev/null; then
         log_info "Existing OS-managed default route detected; keeping it unchanged."
         return 0
     else
@@ -161,7 +162,7 @@ restore_default_routes() {
             restored=1
         fi
     fi
-    if [ "$restored" -eq 0 ] && ! ip -4 route show default 2>/dev/null | grep -q '^default'; then
+    if [ "$restored" -eq 0 ] && ! ip -4 route show default 2>/dev/null | grep '^default' >/dev/null; then
         log_error "Multipath state was removed, but no usable default route could be restored."
         return 1
     fi

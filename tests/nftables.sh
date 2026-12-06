@@ -6,7 +6,7 @@
 #
 # File: nftables.sh
 # Author: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-06
+# Last Modified: 2026-12-07
 #
 # Only render/apply firewall functions in private user/network namespaces.
 # Never run setup/monitor/installer entrypoints or change host services/sysctls.
@@ -20,8 +20,29 @@ if [ "${1:-}" != "--isolated" ]; then
             exit 1
         }
     done
-    exec unshare --user --map-root-user --net bash "$0" --isolated \
+    # Under sudo, namespace-root cannot traverse the runner's private home.
+    # Stage only the tested files in a caller-owned tree; keep isolation intact.
+    SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    STAGE_DIR=$(mktemp -d /tmp/faure-nftables.XXXXXX)
+    STAGED_SCRIPTS=(config.sh utils.sh setup-multipath.sh setup-tproxy.sh monitor-traffic-limit.sh verify-network.sh)
+    cleanup_stage() {
+        local script
+        for script in "${STAGED_SCRIPTS[@]}"; do
+            rm -f "$STAGE_DIR/scripts/$script"
+        done
+        rm -f "$STAGE_DIR/tests/nftables.sh"
+        rmdir "$STAGE_DIR/scripts" "$STAGE_DIR/tests" "$STAGE_DIR"
+    }
+    trap cleanup_stage EXIT
+    mkdir "$STAGE_DIR/scripts" "$STAGE_DIR/tests"
+    for script in "${STAGED_SCRIPTS[@]}"; do
+        cp "$SOURCE_ROOT/scripts/$script" "$STAGE_DIR/scripts/$script"
+    done
+    cp "$SOURCE_ROOT/tests/nftables.sh" "$STAGE_DIR/tests/nftables.sh"
+    cd "$STAGE_DIR"
+    TMPDIR="$STAGE_DIR" unshare --user --map-root-user --net bash "$STAGE_DIR/tests/nftables.sh" --isolated \
         "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/user)"
+    exit 0
 fi
 if [ "$#" -ne 3 ] || [ "$(id -u)" -ne 0 ] \
     || [ "$(readlink /proc/self/ns/net)" = "$2" ] \

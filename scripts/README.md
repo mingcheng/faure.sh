@@ -262,8 +262,10 @@ bash tests/nftables.sh
   rejection, route-mode validation, quota overflow, missing-table recovery,
   disabled services, rollback failures and verifier false positives.
 - [../tests/nftables.sh](../tests/nftables.sh) requires Linux, `nft`, `ip`,
-  `unshare`, `nsenter` and Python 3. It creates private user/network namespaces
-  and refuses the original namespaces. It validates real batches, atomic
+  `unshare`, `nsenter` and Python 3. It stages the tested files in a private
+  temporary tree under `/tmp` before creating user/network namespaces, so
+  sudo does not require namespace-root to traverse a runner-owned checkout.
+  It refuses the original namespaces and validates real batches, atomic
   failure, idempotence, configuration changes, independent quota blocks,
   verifier failures, TCP/UDP TProxy original destinations, DNS delivery,
   published-port coexistence and WAN-mark bypass. It does not invoke host

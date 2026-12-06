@@ -6,7 +6,7 @@
 #
 # File: regression.sh
 # Author: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-06
+# Last Modified: 2026-12-07
 #
 # Only source guarded scripts and exercise functions with command mocks.
 # Never invoke the installer, setup or monitor entrypoints here.
@@ -865,6 +865,34 @@ test_disable_multipath_with_netplan() (
     rm -rf "$netplan_dir"
 )
 
+test_restore_default_routes_large_listing() (
+    # shellcheck source=../scripts/disable-multipath.sh
+    source "$ROOT_DIR/scripts/disable-multipath.sh"
+    has_netplan_config() { return 0; }
+    netplan() { return 0; }
+    delete_managed_default_routes() { :; }
+    cleanup_gateway_host_route() { :; }
+    has_managed_non_os_default() { return "${MANAGED_DEFAULT_STATUS:-1}"; }
+    install_fallback_default_route() {
+        printf 'fallback %s\n' "$*" >>"$TEST_DIR/calls"
+    }
+    ip() {
+        [ "$*" = "-4 route show default" ] || return 99
+        # Exceed the pipe buffer so an early-exiting reader cannot hide SIGPIPE.
+        awk 'BEGIN {
+            for (i = 1; i <= 50000; i++)
+                printf "default via 203.0.113.1 dev eth9 proto static metric %d\n", i
+        }'
+    }
+
+    assert_status 0 restore_default_routes 1 192.0.2.2 192.0.2.1 "" "" wan0
+    assert_calls "fallback " 0
+    assert_status 0 restore_default_routes 0 192.0.2.2 192.0.2.1 "" "" wan0
+    assert_calls "fallback " 0
+    MANAGED_DEFAULT_STATUS=0
+    assert_status 0 restore_default_routes 0 "" "" "" "" wan0
+)
+
 test_disable_multipath_fallback_and_single_nic() (
     # shellcheck source=../scripts/disable-multipath.sh
     source "$ROOT_DIR/scripts/disable-multipath.sh"
@@ -1059,6 +1087,7 @@ tests=(
     test_delete_managed_default_routes
     test_disable_tproxy
     test_disable_multipath_with_netplan
+    test_restore_default_routes_large_listing
     test_disable_multipath_fallback_and_single_nic
     test_disable_network_services
     test_nft_verification_query_failure

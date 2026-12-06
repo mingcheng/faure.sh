@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Bash toolkit that turns a Debian/Ubuntu box into a dual-WAN (or one-NIC side-router) gateway with TProxy. User-facing docs: [README.md](README.md), script reference and variable table: [scripts/README.md](scripts/README.md), sysctl notes: [sysctl.d/README.md](sysctl.d/README.md), compose stacks: [compose/README.md](compose/README.md).
+Bash toolkit that turns a Debian/Ubuntu box into a dual-WAN (or one-NIC side-router) gateway with TProxy. User-facing docs: [README.md](README.md) (English), [README_CN.md](README_CN.md) (Simplified Chinese); script reference and variable table: [scripts/README.md](scripts/README.md), sysctl notes: [sysctl.d/README.md](sysctl.d/README.md), compose stacks: [compose/README.md](compose/README.md).
 
 ## Development and validation
 
@@ -27,7 +27,7 @@ Scripts mutate live routing/nftables state and need root — do **not** run `set
 
 [tests/regression.sh](tests/regression.sh) is also safe locally: it sources guarded function definitions, substitutes command mocks, and writes only temporary fixtures. Keep installer/setup/monitor entrypoints out of these tests.
 
-[tests/nftables.sh](tests/nftables.sh) validates real nftables transactions and TCP/UDP delivery in private user/network namespaces, refusing the original namespaces. It needs Linux, nftables, iproute2, util-linux and Python 3. Only guarded firewall/routing functions run: no host sysctls, services or quota files. CI runs it with sudo to avoid runner restrictions on unprivileged namespaces; isolation is still mandatory.
+[tests/nftables.sh](tests/nftables.sh) stages only its required files in a private temporary tree under `/tmp`, then validates real nftables transactions and TCP/UDP delivery in new user/network namespaces. It needs Linux, nftables, iproute2, util-linux and Python 3. Only guarded firewall/routing functions run: no host sysctls, services or quota files. CI uses sudo to avoid unprivileged namespace restrictions; staging avoids accessing runner-owned private paths from namespace-root. Keep both namespace guards and cleanup intact.
 
 For behavioral checks, use a disposable Debian/Ubuntu VM with isolated networking and filesystem state, and point `FAURE_CONFIG` / `UPLINK_STATE_FILE` at disposable files. A plain `unshare -rnm` is not sufficient for the full installer/monitor lifecycle: traffic monitoring persists data under `/var/lib/faure/traffic`, and uplink monitoring invokes systemd. Namespace-based fixtures must also isolate filesystem writes and access to host services.
 
@@ -60,7 +60,7 @@ For behavioral checks, use a disposable Debian/Ubuntu VM with isolated networkin
 
 1. Default in [scripts/config.sh](scripts/config.sh)
 2. Commented template in [install.sh](install.sh) (`/etc/faure/config.sh` heredoc)
-3. Variable table in [scripts/README.md](scripts/README.md) and, if user-facing, the example in [README.md](README.md)
+3. Variable table in [scripts/README.md](scripts/README.md) and, if user-facing, the examples in [README.md](README.md) and [README_CN.md](README_CN.md); keep both language versions aligned
 4. Checks in [scripts/verify-network.sh](scripts/verify-network.sh) if it affects tables/marks/priorities/chains
 
 New sysctl files under [sysctl.d/](sysctl.d/) are auto-verified by [scripts/verify-kernel.sh](scripts/verify-kernel.sh); add them to the explicit uninstall file list in [README.md](README.md) (never a glob) and the table in [sysctl.d/README.md](sysctl.d/README.md). Set each key in exactly one file, and remember distro files (e.g. `/usr/lib/sysctl.d/50-default.conf`) override ours when they sort later by name. Keys that need a module at boot go with a matching entry in [modules-load.d/faure.conf](modules-load.d/faure.conf). New systemd units must also be added to `SERVICES` in [install.sh](install.sh). Compose stacks never commit credentials: use `env_file: [{path: ./<name>.env, required: false}]` plus a committed `<name>.env.example`.

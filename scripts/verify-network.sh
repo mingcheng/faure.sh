@@ -11,7 +11,7 @@
 # File Created: 2025-12-27 23:53:23
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-06
+# Last Modified: 2026-12-07
 ##
 #
 # Read-only report of the live multipath / TProxy / TTL state. Exits 1 when
@@ -159,7 +159,8 @@ check_nftables() {
     check_pattern "$dns" 'ct status dnat return' "DNS bypass for already DNATed connections."
     check_pattern "$dns" "iifname \"${LAN_IF//./\\.}\" ip saddr $lan_net_re meta l4proto \\{ tcp, udp \\} th dport 53 redirect to :$TPROXY_DNS_PORT([[:space:]]|$)" "LAN TCP/UDP DNS redirect to $TPROXY_DNS_PORT."
     check_mark_rule "$PRIO_TPROXY" "$TPROXY_MARK" "$TPROXY_TABLE"
-    if ip route show table "$TPROXY_TABLE" | grep -qE '^local (default|0\.0\.0\.0/0) dev lo([[:space:]]|$)'; then
+    # Consume the full listing when this report is sourced under pipefail.
+    if ip route show table "$TPROXY_TABLE" | grep -E '^local (default|0\.0\.0\.0/0) dev lo([[:space:]]|$)' >/dev/null; then
         log_pass "Table $TPROXY_TABLE has the local delivery route."
     else
         fail "Table $TPROXY_TABLE is missing 'local 0.0.0.0/0 dev lo'."
