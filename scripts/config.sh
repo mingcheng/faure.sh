@@ -9,7 +9,7 @@
 # File Created: 2026-01-14 22:29:32
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-12-06
 #
 # This file ships with sane defaults. To override any value WITHOUT editing
 # this file (recommended for upgrade-friendly deployments), drop a shell
@@ -41,11 +41,11 @@ export IF2="${IF2-eth1}"
 # override of IF1 also cascades to LAN_IF.
 export LAN_NET="${LAN_NET:-192.168.1.0/24}"
 
-# Routing Tables
+# Private numeric routing-table IDs; 0 and 253..255 belong to the system.
 export TABLE1="${TABLE1:-100}"
 export TABLE2="${TABLE2:-101}"
 
-# Policy routing rule priorities
+# Distinct priorities in 1..32765; all fwmark rules precede both source rules.
 export PRIO_MARK1="${PRIO_MARK1:-90}"
 export PRIO_MARK2="${PRIO_MARK2:-91}"
 export PRIO_TPROXY="${PRIO_TPROXY:-99}"
@@ -57,16 +57,11 @@ export MARK1="${MARK1:-0x100}"
 export MARK2="${MARK2:-0x200}"
 export TPROXY_MARK="${TPROXY_MARK:-0x1}"
 
-# Weights for Multipath
+# ECMP weights in 1..256, used only in balance mode with both uplinks healthy.
 export WEIGHT1="${WEIGHT1:-1}"
 export WEIGHT2="${WEIGHT2:-1}"
-# Multipath egress mode (only meaningful when BOTH uplinks are UP; otherwise
-# the single available uplink is used and these settings are ignored):
-#   "balance"  - ECMP load balancing across both uplinks using WEIGHT1/WEIGHT2
-#                (hashed per flow, weighted by the values above).
-#   "failover" - Active/standby. Only $PRIMARY_IF carries traffic while it is
-#                UP; the other uplink takes over automatically when the
-#                primary fails (handled by monitor-uplink restarting setup).
+# With both uplinks healthy: balance uses weighted per-flow ECMP; failover
+# uses PRIMARY_IF. Single-uplink paths ignore mode, primary and weight settings.
 export MULTIPATH_MODE="${MULTIPATH_MODE:-balance}"
 # Which logical interface is primary in "failover" mode: "IF1" or "IF2".
 export PRIMARY_IF="${PRIMARY_IF:-IF1}"
@@ -77,6 +72,7 @@ export TPROXY_PORT="${TPROXY_PORT:-8848}"
 # REDIRECTed here. Override to e.g. 1053 only if mihomo binds that port.
 export TPROXY_DNS_PORT="${TPROXY_DNS_PORT:-53}"
 export TPROXY_TABLE="${TPROXY_TABLE:-200}"
+# Regular chain inside the dedicated table ip faure_tproxy.
 export CHAIN_NAME="${CHAIN_NAME:-MIHOMO_TPROXY}"
 # How long setup-tproxy.sh waits for both TCP/UDP ports (seconds). Mihomo
 # may need 60s+ to fetch rule providers on a cold start. Keep the timeout
@@ -88,27 +84,10 @@ export TPROXY_WAIT_INTERVAL="${TPROXY_WAIT_INTERVAL:-2}"
 # State File
 export UPLINK_STATE_FILE="${UPLINK_STATE_FILE:-/run/uplink_status}"
 
-# ---------------------------------------------------------------------------
-# Tethering / Hotspot detection bypass (TTL / Hop-Limit normalization)
-# ---------------------------------------------------------------------------
-# Many carriers (and some domestic plans) throttle or meter "tethered" traffic
-# separately by inspecting the IPv4 TTL / IPv6 Hop-Limit of packets leaving
-# the handset: a phone's own traffic egresses at the OS default (Android 64,
-# iOS 64, ...), while tethered downstream devices appear with TTL = default-1
-# because the phone forwarded (and decremented) the packet.
-#
-# When this router sits behind such an uplink (e.g. USB tethering on $IF2),
-# its forwarded packets reach the carrier with TTL = default-2, which is a
-# trivial fingerprint. We neutralize this by rewriting the TTL / Hop-Limit on
-# every WAN egress to a fixed value at mangle POSTROUTING (after the kernel's
-# normal decrement), so packets leave the router as if they originated from a
-# phone.
-#
-#   TTL_BYPASS_ENABLED  - 1 = apply on all active uplinks (default), 0 = off.
-#   TTL_BYPASS_VALUE    - integer 1..255. 65 mimics Android tether egress
-#                         (handset default 64 + 1, since the carrier expects
-#                         TTL to have already been decremented once by the
-#                         phone's forwarding path). 64 mimics direct egress.
+# Normalize TTL/Hop-Limit on every configured uplink, after forwarding.
+# 65 becomes 64 after one more routing hop (e.g. a tethered handset).
+# This removes a TTL fingerprint, not every form of tethering detection.
+# TTL_BYPASS_ENABLED=0 disables both; TTL_BYPASS_VALUE must be in 1..255.
 export TTL_BYPASS_ENABLED="${TTL_BYPASS_ENABLED:-1}"
 export TTL_BYPASS_VALUE="${TTL_BYPASS_VALUE:-65}"
 

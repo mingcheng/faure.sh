@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 mingcheng <mingcheng@apache.org>
 #
-# Set up TPROXY firewall rules for Mihomo/Clash transparent proxying.
+# Set up nftables TPROXY and DNS redirection for Mihomo/Clash.
 #
 # This source code is licensed under the MIT License,
 # which is located in the LICENSE file in the source tree's root directory.
@@ -11,19 +11,13 @@
 # File Created: 2025-03-19 14:32:47
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 #
-# Docker compatibility notes:
-#  * This script never flushes builtin iptables chains (PREROUTING/POSTROUTING/etc.).
-#  * It only manages its own namespaced chain ($CHAIN_NAME) plus a tightly-scoped
-#    DNS REDIRECT in the nat table (matched by -i $LAN_IF -s $LAN_NET --dport 53),
-#    so docker0 / br-* bridge traffic and Docker's DOCKER/DOCKER-USER chains are
-#    untouched.
-#  * All inserts use -A (append). Docker's PREROUTING jump to the DOCKER chain
-#    therefore evaluates first; only LAN-sourced traffic reaches our rules.
-#  * The TPROXY logic lives entirely in the mangle table, which Docker does not
-#    use, so there is no conflict with container port publishing.
+# Owns only table ip faure_tproxy. Multipath marking runs first; its WAN
+# marks must be skipped explicitly because nft accept ends only one base chain.
+# DNS NAT runs after Docker's dstnat hook; router-local destinations bypass
+# TPROXY so published container ports remain reachable.
 
 set -o errexit -o nounset -o pipefail
 
@@ -34,27 +28,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/utils.sh"
 
 validate_tproxy_config() {
-    local value
-    if [ -z "$LAN_IF" ] || [ -z "$LAN_NET" ]; then
-        log_error "LAN_IF and LAN_NET must be set in the configuration override."
+    validate_nft_config || return 1
+    if ! [[ $CHAIN_NAME =~ ^[A-Za-z_][A-Za-z0-9_-]{0,63}$ ]] \
+        || [[ $CHAIN_NAME == prerouting || $CHAIN_NAME == dstnat || $CHAIN_NAME == bypass_ipv4 ]]; then
+        log_error "CHAIN_NAME must be a distinct nftables identifier (1..64 letters, digits, underscores or hyphens)."
         return 1
     fi
-    for value in "$TPROXY_PORT" "$TPROXY_DNS_PORT"; do
-        if ! [[ $value =~ ^[1-9][0-9]{0,4}$ ]] || [ "$value" -gt 65535 ]; then
-            log_error "TProxy and DNS ports must be decimal integers in 1..65535 (got '$value')."
-            return 1
-        fi
-    done
-    for value in "$TPROXY_WAIT_TIMEOUT" "$TPROXY_WAIT_INTERVAL"; do
-        if ! [[ $value =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
-            log_error "TProxy wait settings must be decimal seconds in 0..999999999 (got '$value')."
-            return 1
-        fi
-    done
-    if [ "$TPROXY_WAIT_INTERVAL" -eq 0 ]; then
-        log_error "TPROXY_WAIT_INTERVAL must be greater than zero."
-        return 1
-    fi
+    validate_uint TPROXY_PORT "$TPROXY_PORT" 1 65535 || return 1
+    validate_uint TPROXY_DNS_PORT "$TPROXY_DNS_PORT" 1 65535 || return 1
+    validate_uint TPROXY_WAIT_TIMEOUT "$TPROXY_WAIT_TIMEOUT" 0 999999999 || return 1
+    validate_uint TPROXY_WAIT_INTERVAL "$TPROXY_WAIT_INTERVAL" 1 999999999
 }
 
 # Ensure Mihomo/TProxy listeners exist; otherwise adding redirect rules will
@@ -100,105 +83,69 @@ check_listeners() {
     return 1
 }
 
-# --- Cleanup ---------------------------------------------------------------
-# Only touches our own namespaced chain and a tightly-scoped DNS REDIRECT.
-# Docker's DOCKER / DOCKER-USER / DOCKER-ISOLATION-* chains are never flushed.
-# Rules are matched by their target / comment rather than by the current
-# LAN_IF / LAN_NET, so changing those settings leaves nothing stale behind.
-DNS_RULE_TAG="$FAURE_TPROXY_DNS_TAG"
+render_tproxy_nft() {
+    validate_tproxy_config || return 1
+    cat <<EOF
+table ip faure_tproxy
+delete table ip faure_tproxy
+table ip faure_tproxy {
+    set bypass_ipv4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = {
+            0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16,
+            172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4
+        }
+    }
 
-cleanup_firewall() {
-    cleanup_tproxy_firewall
+    chain $CHAIN_NAME {
+        meta mark { $MARK1, $MARK2 } return
+        fib daddr type local return
+        ip daddr @bypass_ipv4 return
+        meta l4proto { tcp, udp } th dport 53 return
+        meta l4proto { tcp, udp } tproxy to :$TPROXY_PORT meta mark set $TPROXY_MARK accept
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle + 20; policy accept;
+        iifname "$LAN_IF" ip saddr $LAN_NET jump $CHAIN_NAME
+    }
+
+    chain dstnat {
+        type nat hook prerouting priority dstnat + 10; policy accept;
+        meta mark { $MARK1, $MARK2 } return
+        ct status dnat return
+        iifname "$LAN_IF" ip saddr $LAN_NET meta l4proto { tcp, udp } th dport 53 redirect to :$TPROXY_DNS_PORT
+    }
 }
-
-# --- Setup -----------------------------------------------------------------
-setup_tproxy_chain() {
-    log_info "Creating $CHAIN_NAME chain..."
-    iptables -t mangle -N "$CHAIN_NAME" 2>/dev/null || true
-    iptables -t mangle -F "$CHAIN_NAME"
-
-    # Bypass traffic to the router itself and to local / private / multicast
-    # / broadcast destinations. 172.16.0.0/12 includes Docker's default
-    # bridge ranges, so container traffic is never hijacked by TPROXY.
-    iptables -t mangle -A "$CHAIN_NAME" -m addrtype --dst-type LOCAL -j RETURN
-    local bypass_nets=(
-        0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16
-        172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
-        255.255.255.255/32
-    )
-    local net
-    for net in "${bypass_nets[@]}"; do
-        iptables -t mangle -A "$CHAIN_NAME" -d "$net" -j RETURN
-    done
-
-    # Bypass DNS queries here so they fall through to nat/PREROUTING REDIRECT
-    # (-> $TPROXY_DNS_PORT) without having a TPROXY socket attached in mangle.
-    local proto
-    for proto in udp tcp; do
-        iptables -t mangle -A "$CHAIN_NAME" -p "$proto" --dport 53 -j RETURN
-    done
-
-    log_info "Configuring TPROXY rules for TCP/UDP on port $TPROXY_PORT..."
-    # TPROXY sets the whole fwmark itself (no mask = 0xffffffff), so the
-    # exact-match `ip rule fwmark` below hits without a separate MARK rule.
-    for proto in tcp udp; do
-        iptables -t mangle -A "$CHAIN_NAME" -p "$proto" -j TPROXY \
-            --tproxy-mark "$TPROXY_MARK" --on-port "$TPROXY_PORT"
-    done
-
-    # Append (not insert): Docker's DOCKER chain still gets first crack at
-    # PREROUTING; only LAN-sourced traffic on $LAN_IF reaches us.
-    log_info "Attaching $CHAIN_NAME to PREROUTING ($LAN_IF, src $LAN_NET)..."
-    iptables -t mangle -A PREROUTING -i "$LAN_IF" -s "$LAN_NET" -j "$CHAIN_NAME"
+EOF
 }
 
 setup_routing() {
+    validate_routing_config || return 1
     log_info "Setting up routing rules (table $TPROXY_TABLE, prio $PRIO_TPROXY)..."
-    # cleanup_firewall already removed any stale rule, so a plain add is safe.
+    ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE" || return 1
+    clear_tproxy_policy_rules
     ip rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" priority "$PRIO_TPROXY"
-    ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_TABLE"
 }
 
-setup_dns_redirect() {
-    log_info "Setting up DNS redirection -> $TPROXY_DNS_PORT (LAN only)..."
-    local proto
-    for proto in udp tcp; do
-        iptables -t nat -A PREROUTING -i "$LAN_IF" -s "$LAN_NET" -p "$proto" --dport 53 \
-            -m comment --comment "$DNS_RULE_TAG" -j REDIRECT --to-ports "$TPROXY_DNS_PORT"
-    done
-}
-
-verify_setup() {
-    echo ""
-    log_info "=== Verification ==="
-    echo "--- Mangle PREROUTING rules ---"
-    iptables -t mangle -L PREROUTING -n -v | grep "$CHAIN_NAME" \
-        || echo "No $CHAIN_NAME rules found in PREROUTING"
-
-    echo -e "\n--- $CHAIN_NAME chain ---"
-    iptables -t mangle -L "$CHAIN_NAME" -n -v
-
-    echo -e "\n--- Routing rules ---"
-    ip rule show | grep "$TPROXY_TABLE" || true
-
-    echo -e "\n--- TPROXY routing table ---"
-    ip route show table "$TPROXY_TABLE" || true
+configure_tproxy() {
+    local rules
+    rules=$(render_tproxy_nft) || return 1
+    if ! check_listeners; then
+        log_error "Required listeners are not ready; firewall and routing state are unchanged."
+        return 1
+    fi
+    nft_transaction --check <<<"$rules" || return 1
+    setup_routing || return 1
+    nft_transaction <<<"$rules"
 }
 
 # --- Main ------------------------------------------------------------------
 main() {
-    if [ "$(id -u)" -ne 0 ]; then
-        log_error "This script must be run as root."
-        return 1
-    fi
-    local cmd
-    for cmd in iptables ip ss; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            log_error "Command '$cmd' is required but not found."
-            return 1
-        fi
-    done
-    validate_tproxy_config || return 1
+    require_root || return 1
+    require_commands nft ip ss || return 1
 
     log_info "Starting TPROXY setup..."
     log_info "Configuration:"
@@ -209,21 +156,8 @@ main() {
     echo "  Routing Table:  $TPROXY_TABLE (prio $PRIO_TPROXY)"
     echo "  Firewall Mark:  $TPROXY_MARK"
 
-    # Verify listeners FIRST - do not touch firewall/routing state until we
-    # know Mihomo is actually ready. Otherwise a partial cleanup could
-    # blackhole LAN traffic if the proxy never comes up.
-    if ! check_listeners; then
-        log_error "Required listeners are not ready. Aborting without changing any firewall or routing state."
-        exit 1
-    fi
-
-    cleanup_firewall
-    setup_tproxy_chain
-    setup_routing
-    setup_dns_redirect
-
-    log_info "TPROXY firewall rules configured successfully."
-    verify_setup
+    configure_tproxy || return 1
+    log_info "TPROXY nftables rules configured successfully."
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

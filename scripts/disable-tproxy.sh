@@ -11,13 +11,10 @@
 # File Created: 2026-12-05 23:00:00
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 #
-# Docker compatibility notes:
-#  * Never flushes builtin iptables chains.
-#  * Removes only the namespaced $CHAIN_NAME chain, our PREROUTING jump, the
-#    tagged/scoped LAN DNS REDIRECT rules, and the $TPROXY_TABLE policy rules.
+# Removes only table ip faure_tproxy and the TPROXY_TABLE policy routing.
 
 set -o errexit -o nounset -o pipefail
 
@@ -29,7 +26,7 @@ usage() {
     cat <<'EOF'
 Usage: disable-tproxy.sh [-h|--help]
 
-Remove TPROXY iptables chains, DNS redirect rules, policy routing rules, and
+Remove the TPROXY nftables table, DNS redirects, policy routing rules, and
 the TPROXY routing table installed by setup-tproxy.sh.
 EOF
 }
@@ -54,21 +51,11 @@ main() {
         shift
     done
 
-    if [ "$(id -u)" -ne 0 ]; then
-        log_error "This script must be run as root."
-        return 1
-    fi
-
-    local cmd
-    for cmd in iptables ip; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            log_error "Command '$cmd' is required but not found."
-            return 1
-        fi
-    done
+    require_root || return 1
+    require_commands nft ip || return 1
 
     log_info "Disabling TPROXY firewall and routing rules..."
-    disable_tproxy
+    disable_tproxy || return 1
     log_info "TPROXY disabled successfully."
 }
 

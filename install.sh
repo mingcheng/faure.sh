@@ -15,10 +15,9 @@
 # File Created: 2025-12-28 16:31:58
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 
-# Exit immediately if a command exits with a non-zero status, if an undefined variable is used, or if any command in a pipeline fails.
 set -o errexit -o nounset -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/scripts" && pwd)"
@@ -38,29 +37,20 @@ render_systemd_unit() {
 
 main() {
     local PROJECT_DIR="${1:-$(dirname "${BASH_SOURCE[0]}")}"
-    local path unit dest service cmd
+    local path unit dest service
     local -a SERVICES=(
         "monitor-uplink.timer"
         "multipath-routing.service"
         "tproxy-routing.service"
     )
 
-    # Check if running as root
-    if [[ $EUID -ne 0 ]]; then
-        log_error "This script must be run as root"
-        return 1
-    fi
+    require_root || return 1
 
     if [ "$(uname -s)" != Linux ]; then
         log_error "This installer requires a Debian/Ubuntu Linux system with systemd."
         return 1
     fi
-    for cmd in apt-get systemctl; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            log_error "Required command '$cmd' was not found; nothing has been installed."
-            return 1
-        fi
-    done
+    require_commands apt-get systemctl || return 1
     if ! systemctl show-environment >/dev/null; then
         log_error "Cannot contact systemd; nothing has been installed."
         return 1
@@ -99,7 +89,7 @@ main() {
     # --- Package Installation ---
     log_info "Installing required system packages..."
     apt-get update
-    apt-get install -y netplan.io iptables iproute2 procps curl wget \
+    apt-get install -y netplan.io nftables iproute2 procps curl wget \
         iputils-ping dnsutils ca-certificates gnupg lsb-release \
         vnstat jq util-linux
 
@@ -120,42 +110,40 @@ main() {
 #
 # export IF1="eth0"
 # export IF2="eth1"
-# # One-NIC side-router mode: uncomment to disable the secondary uplink.
-# # export IF2=""
+# One-NIC side-router mode: use IF2="" instead of the secondary NIC above.
 # export LAN_IF="eth0"      # defaults to $IF1
 # export LAN_NET="192.168.1.0/24"
 # export TPROXY_PORT="8848"
 # export TPROXY_DNS_PORT="53"
-# # Both ports must have TCP and UDP listeners before rules are installed.
+# Both ports must have TCP and UDP listeners before rules are installed.
 # export TPROXY_WAIT_TIMEOUT=300   # keep below TimeoutStartSec (360s)
 #
-# # Multipath weights (used in "balance" mode):
+# ECMP weights (1..256, used only with two healthy uplinks in balance mode):
 # export WEIGHT1=1
 # export WEIGHT2=2
 #
-# # Multi-gateway egress mode (only when BOTH uplinks are UP):
-# #   balance  - ECMP load balancing using WEIGHT1/WEIGHT2 (default)
-# #   failover - active/standby; only $PRIMARY_IF is used while it is UP,
-# #              the other uplink takes over automatically on failure.
+# Multi-gateway egress mode (only when BOTH uplinks are UP):
+#   balance  - weighted per-flow ECMP (default)
+#   failover - active/standby, preferring PRIMARY_IF while it is healthy
 # export MULTIPATH_MODE="balance"
 # export PRIMARY_IF="IF1"   # used only when MULTIPATH_MODE=failover
 #
-# # Tethering / hotspot detection bypass. Rewrites the IPv4 TTL and IPv6
-# # Hop-Limit of every WAN egress packet so carriers cannot fingerprint
-# # forwarded (tethered) traffic by its decremented TTL. Enabled by default.
-# #   TTL_BYPASS_VALUE=65 mimics a phone forwarding tethered traffic.
-# #   TTL_BYPASS_VALUE=64 mimics direct phone egress.
+# Normalize TTL/Hop-Limit on configured uplinks after forwarding.
+# 65 becomes 64 after one more routing hop; this is not a guarantee
+# against other forms of tethering detection. Use 0 to disable.
 # export TTL_BYPASS_ENABLED=1
 # export TTL_BYPASS_VALUE=65
 #
-# # Last-resort gateway for IF1 when route detection fails ("" disables).
+# Last-resort gateway for IF1 when route detection fails ("" disables).
 # export IF1_GW_FALLBACK="172.16.1.1"
 #
-# # Advanced: change only if they clash with other routing/firewall setups.
+# Advanced: reserve distinct numeric tables and priorities for faure.
+# Table IDs: 1..4294967295, excluding the system tables 253..255.
 # export TABLE1=100 TABLE2=101 TPROXY_TABLE=200
 # export MARK1=0x100 MARK2=0x200 TPROXY_MARK=0x1
+# Priorities: 1..32765; all fwmark rules must precede both source rules.
 # export PRIO_MARK1=90 PRIO_MARK2=91 PRIO_TPROXY=99 PRIO_SRC1=100 PRIO_SRC2=101
-# export CHAIN_NAME="MIHOMO_TPROXY"
+# export CHAIN_NAME="MIHOMO_TPROXY" # chain inside table ip faure_tproxy
 # export TPROXY_WAIT_INTERVAL=2
 # export UPLINK_STATE_FILE="/run/uplink_status"
 EOF
@@ -204,6 +192,7 @@ EOF
     log_info "       systemctl restart systemd-modules-load.service"
     log_info "       sysctl --system"
     log_info "  4. Start services manually for the first time:"
+    log_info "       Do not load a global ruleset that flushes other firewall tables."
     log_info "       systemctl start multipath-routing.service"
     log_info "       systemctl start tproxy-routing.service"
     log_info "       systemctl start monitor-uplink.timer"

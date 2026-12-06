@@ -11,7 +11,7 @@
 # File Created: 2025-12-27 22:40:47
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-10-28 17:34:53
+# Last Modified: 2026-12-06
 ##
 
 set -o errexit -o nounset -o pipefail
@@ -20,45 +20,39 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=utils.sh
 source "$SCRIPT_DIR/utils.sh"
 
-# --- Helpers ---------------------------------------------------------------
-# Returns 0 if the routing table for $iface looks broken (UP+IP but empty or
-# unreachable gateway), so that we can trigger a re-setup.
-needs_restore() {
-    local iface=$1 table=$2 gw current_ip route detected_gw
-
-    current_ip=$(get_ip "$iface")
-    [ -n "$current_ip" ] || return 1
-
-    if ! route=$(ip -4 route show table "$table" default 2>/dev/null) || [ -z "$route" ]; then
-        log_warn "Interface $iface is UP with IP, but Table $table has no default route."
+# 0 = repair needed, 1 = healthy, 2 = inspection failed.
+routing_needs_restore() {
+    local has_secondary=$1 status routes
+    if nft_table_exists inet faure_multipath; then
+        :
+    else
+        status=$?
+        [ "$status" -eq 1 ] || return 2
+        log_warn "Table inet faure_multipath is missing."
         return 0
     fi
 
-    if [[ " $route " != *" dev $iface "* || " $route " != *" src $current_ip "* ]]; then
-        log_warn "Table $table no longer matches $iface ($current_ip); refreshing DHCP-dependent routes and rules."
+    if uplink_needs_restore "$IF1" "$TABLE1" \
+        || { [ "$has_secondary" -eq 1 ] && uplink_needs_restore "$IF2" "$TABLE2"; }; then
         return 0
     fi
-
-    gw=$(awk '$2 == "via" { print $3; exit }' <<<"$route")
-    detected_gw=$(get_gateway "$iface" "$table")
-    if [ -n "$detected_gw" ] && [ "$gw" != "$detected_gw" ]; then
-        log_warn "Gateway for $iface changed from ${gw:-<none>} to $detected_gw."
-        return 0
+    if ! routes=$(ip -4 route show default); then
+        log_error "Cannot inspect the main default route."
+        return 2
     fi
-    if [ -n "$gw" ] && ! ip route get "$gw" dev "$iface" >/dev/null 2>&1; then
-        log_warn "Gateway $gw in Table $table is unreachable from $iface."
+    if ! grep -q '^default' <<<"$routes"; then
+        log_warn "The main IPv4 default route is missing."
         return 0
     fi
     return 1
 }
 
 ensure_tproxy_started() {
-    local enabled
-    systemctl is-active --quiet tproxy-routing.service && return 0
+    local enabled status action=start
     if ! enabled=$(systemctl is-enabled tproxy-routing.service); then
         case "$enabled" in
             disabled | masked | masked-runtime)
-                log_info "TProxy is $enabled; skipping automatic startup."
+                log_info "TProxy is $enabled; leaving it unchanged."
                 return 0
                 ;;
             *)
@@ -67,9 +61,19 @@ ensure_tproxy_started() {
                 ;;
         esac
     fi
-    log_warn "TProxy is not active; starting tproxy-routing.service..."
-    if ! systemctl start tproxy-routing.service; then
-        log_error "tproxy-routing.service failed to start; the next monitor run will retry."
+    if systemctl is-active --quiet tproxy-routing.service; then
+        # RemainAfterExit can stay active after a firewall reload erased our table.
+        if nft_table_exists ip faure_tproxy; then
+            return 0
+        else
+            status=$?
+            [ "$status" -eq 1 ] || return 1
+            action=restart
+        fi
+    fi
+    log_warn "TProxy needs recovery; running systemctl $action tproxy-routing.service..."
+    if ! systemctl "$action" tproxy-routing.service; then
+        log_error "tproxy-routing.service failed to $action; the next monitor run will retry."
         return 1
     fi
 }
@@ -87,21 +91,21 @@ trigger_restart() {
 
 # --- Main ------------------------------------------------------------------
 main() {
-    if [ "$(id -u)" -ne 0 ]; then
-        log_error "This script must be run as root."
-        return 1
-    fi
+    require_root || return 1
+    require_commands nft ip ping timeout systemctl || return 1
+    validate_nft_config || return 1
 
     local RESTART_REASON="" HAS_SECONDARY_UPLINK=0
-    local GW1 GW2="" STATUS1=0 STATUS2=0 NEW_STATE OLD_STATE=""
+    local GW1 GW2="" STATUS1=0 STATUS2=0 NEW_STATE OLD_STATE="" status
     if secondary_uplink_enabled; then
         HAS_SECONDARY_UPLINK=1
     fi
 
-    if needs_restore "$IF1" "$TABLE1" || { [ "$HAS_SECONDARY_UPLINK" -eq 1 ] && needs_restore "$IF2" "$TABLE2"; }; then
-        RESTART_REASON="missing/broken routing table"
-    elif ! ip -4 route show default | grep -q '^default'; then
-        RESTART_REASON="missing main default route"
+    if routing_needs_restore "$HAS_SECONDARY_UPLINK"; then
+        RESTART_REASON="missing/broken routing or nftables state"
+    else
+        status=$?
+        [ "$status" -eq 1 ] || return 1
     fi
 
     GW1=$(get_gateway "$IF1" "$TABLE1")

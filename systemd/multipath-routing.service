@@ -1,6 +1,6 @@
 [Unit]
 Description=Multipath Routing Setup
-After=network-online.target
+After=network-online.target nftables.service
 Wants=network-online.target
 Before=tproxy-routing.service
 

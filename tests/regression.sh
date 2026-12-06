@@ -6,7 +6,7 @@
 #
 # File: regression.sh
 # Author: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 #
 # Only source guarded scripts and exercise functions with command mocks.
 # Never invoke the installer, setup or monitor entrypoints here.
@@ -16,10 +16,14 @@ set -o errexit -o nounset -o pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR=$(mktemp -d)
-trap 'rm -rf "$TEST_DIR/netplan"; rm -f "$TEST_DIR/config" "$TEST_DIR/calls" "$TEST_DIR/output" "$TEST_DIR/rules" "$TEST_DIR/rules-next" "$TEST_DIR/uplink_status"; rmdir "$TEST_DIR"' EXIT
+trap 'rm -rf "$TEST_DIR/netplan"; rm -f "$TEST_DIR/config" "$TEST_DIR/calls" "$TEST_DIR/output" "$TEST_DIR/rules" "$TEST_DIR/rules-next" "$TEST_DIR/check-rules" "$TEST_DIR/uplink_status"; rmdir "$TEST_DIR"' EXIT
 export FAURE_CONFIG="$TEST_DIR/config"
 export IF1=wan0 IF2=wan1 LAN_IF=wan0
 export TPROXY_PORT=8848 TPROXY_DNS_PORT=53
+export TABLE1=100 TABLE2=101 TPROXY_TABLE=200
+export MARK1=0x100 MARK2=0x200 TPROXY_MARK=0x1
+export PRIO_MARK1=90 PRIO_MARK2=91 PRIO_TPROXY=99 PRIO_SRC1=100 PRIO_SRC2=101
+export UPLINK_STATE_FILE="$TEST_DIR/uplink_status"
 : >"$FAURE_CONFIG"
 # shellcheck source=../scripts/utils.sh
 source "$ROOT_DIR/scripts/utils.sh"
@@ -217,124 +221,312 @@ test_probe_termination_cleanup() (
     assert_calls "route del" 1
 )
 
-mock_firewall() {
-    iptables() {
-        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
-        case "$3" in
-            -S)
-                [ "${LIST_STATUS:-0}" -eq 0 ] || return 1
-                printf '%s\n' "-P $4 ACCEPT"
-                cat "$TEST_DIR/rules"
-                if [ "${INSERT_AFTER_LIST:-0}" -eq 1 ]; then
-                    {
-                        printf '%s\n' '-A PREROUTING -j DOCKER'
-                        cat "$TEST_DIR/rules"
-                    } >"$TEST_DIR/rules-next"
-                    mv "$TEST_DIR/rules-next" "$TEST_DIR/rules"
-                fi
+mock_nft() {
+    nft() {
+        printf 'nft %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "--check -f -")
+                cat >"$TEST_DIR/check-rules"
+                return "${NFT_CHECK_STATUS:-0}"
                 ;;
-            -D)
-                [ "${DELETE_STATUS:-0}" -eq 0 ] || return 1
-                local comment="" arg previous="" quoted line found=0
-                for arg in "$@"; do
-                    if [ "$previous" = --comment ]; then
-                        comment=$arg
-                        break
-                    fi
-                    previous=$arg
-                done
-                [ -n "$comment" ] || return 1
-                printf 'comment=<%s>\n' "$comment" >>"$TEST_DIR/calls"
-                quoted=${comment//\\/\\\\}
-                quoted=${quoted//\"/\\\"}
-                while IFS= read -r line; do
-                    if [ "$found" -eq 0 ] && [[ $line == *"--comment \"$quoted\" "* || $line == *"--comment $comment "* ]]; then
-                        found=1
-                    else
-                        printf '%s\n' "$line"
-                    fi
-                done <"$TEST_DIR/rules" >"$TEST_DIR/rules-next"
+            "-f -")
+                cat >"$TEST_DIR/rules-next"
+                [ "${NFT_STATUS:-0}" -eq 0 ] || return 1
                 mv "$TEST_DIR/rules-next" "$TEST_DIR/rules"
-                [ "$found" -eq 1 ]
                 ;;
-            -F | -X) return 0 ;;
+            "list tables")
+                [ "${NFT_QUERY_STATUS:-0}" -eq 0 ] || return 1
+                printf '%s\n' "${NFT_TABLES-$'table inet faure_multipath\ntable ip faure_tproxy'}"
+                ;;
             *) return 99 ;;
         esac
     }
 }
 
-test_delete_quoted_rules() (
-    mock_firewall
-    printf '%s\n' \
-        '-A PREROUTING -m comment --comment "keep spaces and \"quotes\"" -j ACCEPT' \
-        '-A PREROUTING -m comment --comment "remove this rule" -j REDIRECT' \
-        '-A PREROUTING -m comment --comment "remove \"quotes\" \\path $HOME; *" -j REDIRECT' \
-        '-A PREROUTING -m comment --comment remove -j REDIRECT' >"$TEST_DIR/rules"
-    delete_rules iptables nat PREROUTING '--comment "?remove'
-    assert_equal '-A PREROUTING -m comment --comment "keep spaces and \"quotes\"" -j ACCEPT' "$(cat "$TEST_DIR/rules")"
-    assert_calls 'comment=<remove this rule>' 1
-    assert_calls 'comment=<remove "quotes" \path $HOME; *>' 1
-    assert_calls 'comment=<remove>' 1
+test_multipath_nft_generation() (
+    # shellcheck source=../scripts/setup-multipath.sh
+    source "$ROOT_DIR/scripts/setup-multipath.sh"
+    mock_nft
+    HAS_IF1=1 HAS_IF2=1
+    CONFIGURED_UPLINKS=("$IF1" "$IF2")
+    TTL_BYPASS_ENABLED=1 TTL_BYPASS_VALUE=65
+    render_multipath_nft | nft_transaction
+    assert_calls "nft -f -" 1
+    grep -qF 'type filter hook prerouting priority mangle - 10;' "$TEST_DIR/rules"
+    grep -qF 'type route hook output priority mangle - 10;' "$TEST_DIR/rules"
+    grep -qF 'meta nfproto ipv4 ct mark != 0 meta mark set ct mark' "$TEST_DIR/rules"
+    grep -qF 'meta mark { 0x100, 0x200 } ct mark set meta mark' "$TEST_DIR/rules"
+    grep -qF 'iifname "wan1" ct state new meta mark set 0x200' "$TEST_DIR/rules"
+    grep -qF 'type nat hook postrouting priority srcnat + 10;' "$TEST_DIR/rules"
+    grep -qF 'meta nfproto ipv4 oifname "wan1" masquerade' "$TEST_DIR/rules"
+    grep -qF 'oifname "wan0" ip ttl set 65' "$TEST_DIR/rules"
+    grep -qF 'oifname "wan1" ip6 hoplimit set 65' "$TEST_DIR/rules"
+    awk '
+        /ip saddr .* return/ { bypass = NR }
+        /ct state new/ && !mark { mark = NR }
+        END { exit !(bypass && mark && bypass < mark) }
+    ' "$TEST_DIR/rules"
 )
 
-test_delete_preserves_concurrent_inserts() (
-    mock_firewall
-    INSERT_AFTER_LIST=1
-    printf '%s\n' '-A PREROUTING -m comment --comment remove -j REDIRECT' >"$TEST_DIR/rules"
-    delete_rules iptables nat PREROUTING '--comment remove( |$)'
-    assert_equal '-A PREROUTING -j DOCKER' "$(cat "$TEST_DIR/rules")"
+test_multipath_single_and_inactive_uplink() (
+    # shellcheck source=../scripts/setup-multipath.sh
+    source "$ROOT_DIR/scripts/setup-multipath.sh"
+    HAS_IF1=1 HAS_IF2=0
+    CONFIGURED_UPLINKS=("$IF1" "$IF2")
+    TTL_BYPASS_ENABLED=0
+    render_multipath_nft >"$TEST_DIR/rules"
+    grep -qF 'oifname "wan1" masquerade' "$TEST_DIR/rules"
+    assert_status 1 grep -qF 'iifname "wan1" ct state new' "$TEST_DIR/rules"
+    IF2=""
+    CONFIGURED_UPLINKS=("$IF1")
+    render_multipath_nft >"$TEST_DIR/rules"
+    assert_status 1 grep -qE 'wan1|ip ttl set|ip6 hoplimit set' "$TEST_DIR/rules"
+    IF2="$IF1"
+    render_multipath_nft >"$TEST_DIR/rules-next"
+    cmp "$TEST_DIR/rules" "$TEST_DIR/rules-next"
+    HAS_IF1=0 HAS_IF2=1 IF2=wan1
+    CONFIGURED_UPLINKS=("$IF1" "$IF2")
+    render_multipath_nft >"$TEST_DIR/rules"
+    assert_status 1 grep -qF 'iifname "wan0" ct state new' "$TEST_DIR/rules"
+    grep -qF 'iifname "wan1" ct state new' "$TEST_DIR/rules"
 )
 
-test_dns_cleanup_idempotent() (
-    # shellcheck source=../scripts/setup-tproxy.sh
-    source "$ROOT_DIR/scripts/setup-tproxy.sh"
-    mock_firewall
+mock_default_routes() {
     ip() {
         printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
-        [[ $* == "route flush table "* ]]
+        case "$*" in
+            "-o -4 route show default") printf 'default via 192.0.2.1 dev wan0 metric 100\n' ;;
+            "-4 route del default "*) return 0 ;;
+            "route replace default "*) return "${REPLACE_STATUS:-0}" ;;
+            *) return 99 ;;
+        esac
     }
-    printf '%s\n' \
-        '-A PREROUTING -j DOCKER' \
-        '-A PREROUTING -i old0 -m comment --comment "faure-tproxy-dns" -j REDIRECT' \
-        '-A PREROUTING -i old1 -m comment --comment faure-tproxy-dns -j REDIRECT' \
-        '-A PREROUTING -m comment --comment "faure-tproxy-dns-other" -j ACCEPT' >"$TEST_DIR/rules"
-    cleanup_firewall >/dev/null
-    cleanup_firewall >/dev/null
-    assert_equal $'-A PREROUTING -j DOCKER\n-A PREROUTING -m comment --comment "faure-tproxy-dns-other" -j ACCEPT' "$(cat "$TEST_DIR/rules")"
-    assert_calls 'comment=<faure-tproxy-dns>' 2
-    assert_calls "ip rule del priority $PRIO_TPROXY" 2
+    HAS_IF1=1 HAS_IF2=1 IF1_UP=1 IF2_UP=1
+    IP1=192.0.2.2 IP2=198.51.100.2 GW1=192.0.2.1 GW2=198.51.100.1
+    CONFIGURED_UPLINKS=("$IF1" "$IF2")
+}
+
+test_default_route_rejects_invalid_mode_settings() (
+    # shellcheck source=../scripts/setup-multipath.sh
+    source "$ROOT_DIR/scripts/setup-multipath.sh"
+    mock_default_routes
+    MULTIPATH_MODE=balance WEIGHT2=1
+    local value
+    for value in 0 257 08 invalid; do
+        WEIGHT1="$value"
+        assert_status 1 configure_default_route
+    done
+    WEIGHT1=1 MULTIPATH_MODE=invalid
+    assert_status 1 configure_default_route
+    MULTIPATH_MODE=failover PRIMARY_IF=wan1
+    assert_status 1 configure_default_route
+    assert_calls "ip " 0
+    MULTIPATH_MODE=balance WEIGHT1=256
+    assert_status 0 configure_default_route
+    assert_calls 'nexthop via 192.0.2.1 dev wan0 weight 256' 1
 )
 
-test_firewall_errors() (
-    mock_firewall
-    LIST_STATUS=1
-    assert_status 1 delete_rules iptables nat PREROUTING REDIRECT
-    LIST_STATUS=0 DELETE_STATUS=1
-    printf '%s\n' '-A PREROUTING -m comment --comment remove -j REDIRECT' >"$TEST_DIR/rules"
-    assert_status 1 delete_rules iptables nat PREROUTING REDIRECT
-    DELETE_STATUS=0
-    printf '%s\n' '-A PREROUTING -m comment --comment "unterminated -j REDIRECT' >"$TEST_DIR/rules"
-    assert_status 1 delete_rules iptables nat PREROUTING REDIRECT
+test_default_route_modes_and_single_uplink() (
+    # shellcheck source=../scripts/setup-multipath.sh
+    source "$ROOT_DIR/scripts/setup-multipath.sh"
+    mock_default_routes
+    MULTIPATH_MODE=balance WEIGHT1=1 WEIGHT2=3
+    assert_status 0 configure_default_route
+    assert_calls 'ip route replace default scope global nexthop via 192.0.2.1 dev wan0 weight 1 nexthop via 198.51.100.1 dev wan1 weight 3' 1
+    MULTIPATH_MODE=failover PRIMARY_IF=IF2 WEIGHT1=invalid
+    assert_status 0 configure_default_route
+    assert_calls 'ip route replace default via 198.51.100.1 dev wan1 src 198.51.100.2' 1
+    PRIMARY_IF=IF1
+    assert_status 0 configure_default_route
+    assert_calls 'ip route replace default via 192.0.2.1 dev wan0 src 192.0.2.2' 1
+    IF1_UP=0 MULTIPATH_MODE=invalid PRIMARY_IF=invalid
+    assert_status 0 configure_default_route
+    assert_calls 'ip route replace default via 198.51.100.1 dev wan1 src 198.51.100.2' 2
+    IF2_UP=0
+    assert_status 0 configure_default_route
+    assert_calls 'ip route replace default via 192.0.2.1 dev wan0 src 192.0.2.2' 2
+    REPLACE_STATUS=1
+    assert_status 1 configure_default_route
 )
 
-test_optional_ipv6_cleanup() (
-    mock_firewall
-    ip6tables() { return 1; }
-    assert_status 0 clear_ttl_bypass wan0
-    assert_status 0 clear_ttl_bypass --all
+test_nft_config_validation() (
+    local value
+    for value in 'wan"; drop' 'too-long-interface' '..' ''; do
+        LAN_IF="$value"
+        assert_status 1 validate_nft_config
+    done
+    LAN_IF=wan0
+    for value in '192.168.1.0/33' '999.0.0.0/8' '192.168.1.0/24; drop' '192.168.1.2/24'; do
+        LAN_NET="$value"
+        assert_status 1 validate_nft_config
+    done
+    LAN_NET=192.168.1.0/24
+    for value in 0 0x0 08 -1 4294967296 '0x100; drop'; do
+        MARK1="$value"
+        assert_status 1 validate_nft_config
+    done
+    MARK1=512
+    assert_status 1 validate_nft_config
+    MARK1=1
+    assert_status 1 validate_nft_config
+    MARK1=256
+    assert_status 0 validate_nft_config
+    LAN_NET=192.168.1.2/32
+    assert_status 0 validate_nft_config
 )
 
-test_tproxy_chain_bypasses_dns() (
+test_routing_config_validation() (
+    local value
+    for value in 0 253 254 255 main local all 4294967296 0100; do
+        TABLE1="$value"
+        assert_status 1 validate_nft_config
+    done
+    TABLE1=100 TABLE2=100
+    assert_status 1 validate_nft_config
+    TABLE2=101 TPROXY_TABLE=100
+    assert_status 1 validate_nft_config
+    TPROXY_TABLE=200
+    for value in 0 32766 32767 -1 abc 099; do
+        PRIO_TPROXY="$value"
+        assert_status 1 validate_nft_config
+    done
+    PRIO_TPROXY="$PRIO_MARK1"
+    assert_status 1 validate_nft_config
+    PRIO_TPROXY=99 PRIO_SRC1=50
+    assert_status 1 validate_nft_config
+    PRIO_SRC1=100 TABLE1=4294967295
+    assert_status 0 validate_nft_config
+)
+
+test_cleanup_rejects_unsafe_config() (
+    # shellcheck source=../scripts/disable-multipath.sh
+    source "$ROOT_DIR/scripts/disable-multipath.sh"
+    mock_nft
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        [[ $* != "rule del "* ]]
+    }
+    TPROXY_TABLE=254
+    assert_status 1 cleanup_tproxy_firewall
+    TPROXY_TABLE=200 TABLE2=255
+    assert_status 1 cleanup_multipath_rules
+    assert_calls "nft " 0
+    assert_calls "ip " 0
+)
+
+test_invalid_ttl_rejected_before_rendering() (
+    # shellcheck source=../scripts/setup-multipath.sh
+    source "$ROOT_DIR/scripts/setup-multipath.sh"
+    CONFIGURED_UPLINKS=("$IF1")
+    TTL_BYPASS_ENABLED=1
+    local value
+    for value in 0 256 -1 abc 08 ''; do
+        TTL_BYPASS_VALUE="$value"
+        assert_status 1 render_multipath_nft
+        assert_equal 0 "$(grep -c '^table ' "$TEST_DIR/output" || true)"
+    done
+    TTL_BYPASS_ENABLED=0
+    assert_status 0 render_multipath_nft
+    TTL_BYPASS_ENABLED=tru
+    assert_status 1 render_multipath_nft
+)
+
+test_nft_errors_preserve_routing() (
+    mock_nft
+    NFT_STATUS=1
+    ip() { printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"; }
+    printf 'existing rules\n' >"$TEST_DIR/rules"
+    assert_status 1 cleanup_tproxy_firewall
+    assert_equal 'existing rules' "$(cat "$TEST_DIR/rules")"
+    assert_calls "ip " 0
+    assert_status 1 clear_traffic_limit_block wan1
+)
+
+test_tproxy_rules_scoped() (
     # shellcheck source=../scripts/setup-tproxy.sh
     source "$ROOT_DIR/scripts/setup-tproxy.sh"
-    iptables() {
-        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
+    render_tproxy_nft >"$TEST_DIR/rules"
+    grep -qF 'meta mark { 0x100, 0x200 } return' "$TEST_DIR/rules"
+    grep -qF 'fib daddr type local return' "$TEST_DIR/rules"
+    grep -qF 'ip daddr @bypass_ipv4 return' "$TEST_DIR/rules"
+    grep -qF 'meta l4proto { tcp, udp } th dport 53 return' "$TEST_DIR/rules"
+    grep -qF "meta l4proto { tcp, udp } tproxy to :$TPROXY_PORT meta mark set $TPROXY_MARK accept" "$TEST_DIR/rules"
+    grep -qF "iifname \"$LAN_IF\" ip saddr $LAN_NET jump $CHAIN_NAME" "$TEST_DIR/rules"
+    grep -qF "iifname \"$LAN_IF\" ip saddr $LAN_NET meta l4proto { tcp, udp } th dport 53 redirect to :$TPROXY_DNS_PORT" "$TEST_DIR/rules"
+    grep -qF 'type nat hook prerouting priority dstnat + 10;' "$TEST_DIR/rules"
+    grep -qF 'ct status dnat return' "$TEST_DIR/rules"
+)
+
+test_traffic_block_transactions() (
+    # shellcheck source=../scripts/monitor-traffic-limit.sh
+    source "$ROOT_DIR/scripts/monitor-traffic-limit.sh"
+    mock_nft
+    IFACE=wan1
+    block_interface
+    grep -qF 'type filter hook forward priority filter - 10;' "$TEST_DIR/rules"
+    grep -qF 'iifname @blocked_ifaces drop' "$TEST_DIR/rules"
+    grep -qF 'oifname @blocked_ifaces drop' "$TEST_DIR/rules"
+    grep -qF 'add element inet faure_traffic blocked_ifaces { "wan1" }' "$TEST_DIR/rules"
+    assert_status 1 grep -qE '(delete|flush) (table|set)' "$TEST_DIR/rules"
+    unblock_interface >/dev/null
+    grep -qF 'delete element inet faure_traffic blocked_ifaces { "wan1" }' "$TEST_DIR/rules"
+    NFT_STATUS=1
+    assert_status 1 block_interface
+    assert_status 1 unblock_interface
+    IFACE='invalid"name'
+    assert_status 1 block_interface
+    assert_calls "nft -f -" 4
+)
+
+test_traffic_limit_bounds_and_overflow() (
+    # shellcheck source=../scripts/monitor-traffic-limit.sh
+    source "$ROOT_DIR/scripts/monitor-traffic-limit.sh"
+    LIMIT_GB=100 WARNING_PERCENT=80
+    calculate_traffic_limits
+    assert_equal 107374182400 "$LIMIT_BYTES"
+    assert_equal 85899345920 "$WARNING_BYTES"
+    LIMIT_GB=8589934591 WARNING_PERCENT=100
+    calculate_traffic_limits
+    assert_equal 9223372035781033984 "$LIMIT_BYTES"
+    assert_equal "$LIMIT_BYTES" "$WARNING_BYTES"
+    local value
+    for value in 08 8589934592 999999999999999999999 -1; do
+        LIMIT_GB="$value"
+        assert_status 1 calculate_traffic_limits
+    done
+    LIMIT_GB=100
+    for value in 08 101 -1 invalid; do
+        WARNING_PERCENT="$value"
+        assert_status 1 calculate_traffic_limits
+    done
+    LIMIT_GB=0 WARNING_PERCENT=0
+    calculate_traffic_limits
+    assert_equal 0 "$LIMIT_BYTES"
+    assert_equal 0 "$WARNING_BYTES"
+)
+
+test_traffic_counter_read_failure() (
+    # shellcheck source=../scripts/monitor-traffic-limit.sh
+    source "$ROOT_DIR/scripts/monitor-traffic-limit.sh"
+    IFACE=wan1
+    cat() {
+        case "$1" in
+            */rx_bytes)
+                [ "${MISSING_COUNTER:-}" != rx ] || return 1
+                printf '100\n'
+                ;;
+            */tx_bytes)
+                [ "${MISSING_COUNTER:-}" != tx ] || return 1
+                printf '200\n'
+                ;;
+            *) command cat "$@" ;;
+        esac
     }
-    setup_tproxy_chain >/dev/null
-    assert_calls "iptables -t mangle -A $CHAIN_NAME -p udp --dport 53 -j RETURN" 1
-    assert_calls "iptables -t mangle -A $CHAIN_NAME -p tcp --dport 53 -j RETURN" 1
-    assert_calls "iptables -t mangle -A $CHAIN_NAME -p tcp -j TPROXY --tproxy-mark $TPROXY_MARK --on-port $TPROXY_PORT" 1
-    assert_calls "iptables -t mangle -A $CHAIN_NAME -p udp -j TPROXY --tproxy-mark $TPROXY_MARK --on-port $TPROXY_PORT" 1
+    assert_equal 300 "$(get_bytes)"
+    MISSING_COUNTER=rx
+    assert_status 1 get_bytes
+    MISSING_COUNTER=tx
+    assert_status 1 get_bytes
 )
 
 mock_listeners() {
@@ -345,6 +537,40 @@ mock_listeners() {
         printf '%s\n' 'LISTEN 0 128 0.0.0.0:8848 0.0.0.0:*'
     }
 }
+
+test_tproxy_setup_prerequisites() (
+    # shellcheck source=../scripts/setup-tproxy.sh
+    source "$ROOT_DIR/scripts/setup-tproxy.sh"
+    mock_nft
+    mock_listeners
+    ip() {
+        printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
+        case "$*" in
+            "rule del "*) return 1 ;;
+            "rule add "*) return "${ROUTE_STATUS:-0}" ;;
+        esac
+    }
+    TPROXY_WAIT_TIMEOUT=0
+    MISSING_SOCKET="-H -lnu sport = :$TPROXY_PORT"
+    assert_status 1 configure_tproxy
+    assert_calls "nft " 0
+    assert_calls "ip " 0
+    MISSING_SOCKET="" NFT_CHECK_STATUS=1
+    assert_status 1 configure_tproxy
+    assert_calls "nft --check -f -" 1
+    assert_calls "nft -f -" 0
+    assert_calls "ip " 0
+    NFT_CHECK_STATUS=0 ROUTE_STATUS=1
+    assert_status 1 configure_tproxy
+    assert_calls "nft -f -" 0
+    ROUTE_STATUS=0
+    assert_status 0 configure_tproxy
+    assert_calls "nft -f -" 1
+    assert_calls "route flush" 0
+    cmp "$TEST_DIR/check-rules" "$TEST_DIR/rules"
+    NFT_STATUS=1
+    assert_status 1 configure_tproxy
+)
 
 test_all_listener_protocols() (
     # shellcheck source=../scripts/setup-tproxy.sh
@@ -408,6 +634,11 @@ test_tproxy_config_validation() (
     assert_status 1 validate_tproxy_config
     TPROXY_DNS_PORT=53 LAN_IF=""
     assert_status 1 validate_tproxy_config
+    LAN_IF=wan0
+    for value in 'bad;chain' prerouting dstnat bypass_ipv4 ''; do
+        CHAIN_NAME="$value"
+        assert_status 1 validate_tproxy_config
+    done
 )
 
 test_monitor_address_changes() (
@@ -424,22 +655,23 @@ test_monitor_address_changes() (
     }
     ADDRESS=192.0.2.2
     ROUTE="default via 192.0.2.1 dev wan0 src 192.0.2.2"
-    assert_status 1 needs_restore wan0 100
+    assert_status 1 uplink_needs_restore wan0 100
     ADDRESS=192.0.2.3
-    assert_status 0 needs_restore wan0 100
+    assert_status 0 uplink_needs_restore wan0 100
     ROUTE=""
-    assert_status 0 needs_restore wan0 100
+    assert_status 0 uplink_needs_restore wan0 100
     ADDRESS=""
-    assert_status 1 needs_restore wan0 100
+    assert_status 1 uplink_needs_restore wan0 100
     ADDRESS=192.0.2.2
     ROUTE="default via 192.0.2.1 dev wan0 src 192.0.2.2"
     GATEWAY_STATUS=1
-    assert_status 0 needs_restore wan0 100
+    assert_status 0 uplink_needs_restore wan0 100
     GATEWAY_STATUS=0 GATEWAY=192.0.2.254
-    assert_status 0 needs_restore wan0 100
+    assert_status 0 uplink_needs_restore wan0 100
 )
 
 mock_systemd() {
+    mock_nft
     systemctl() {
         printf 'systemctl %s\n' "$*" >>"$TEST_DIR/calls"
         case "$1" in
@@ -454,6 +686,47 @@ mock_systemd() {
         esac
     }
 }
+
+test_monitor_missing_firewall_tables() (
+    # shellcheck source=../scripts/monitor-uplink.sh
+    source "$ROOT_DIR/scripts/monitor-uplink.sh"
+    mock_nft
+    get_ip() { return 0; }
+    ip() {
+        [ "${IP_QUERY_STATUS:-0}" -eq 0 ] || return 1
+        printf '%s\n' "${MAIN_ROUTE-default via 192.0.2.1 dev wan0}"
+    }
+    assert_status 1 routing_needs_restore 0
+    NFT_TABLES='table ip faure_tproxy'
+    assert_status 0 routing_needs_restore 0
+    NFT_QUERY_STATUS=1
+    assert_status 2 routing_needs_restore 0
+    NFT_QUERY_STATUS=0 NFT_TABLES='table inet faure_multipath' MAIN_ROUTE=""
+    assert_status 0 routing_needs_restore 0
+    IP_QUERY_STATUS=1
+    assert_status 2 routing_needs_restore 0
+)
+
+test_active_tproxy_missing_table_recovery() (
+    # shellcheck source=../scripts/monitor-uplink.sh
+    source "$ROOT_DIR/scripts/monitor-uplink.sh"
+    mock_systemd
+    ACTIVE_STATUS=0
+    assert_status 0 ensure_tproxy_started
+    assert_calls "systemctl restart " 0
+    NFT_TABLES='table inet faure_multipath'
+    assert_status 0 ensure_tproxy_started
+    assert_calls "systemctl restart tproxy-routing.service" 1
+    RESTART_STATUS=1
+    assert_status 1 ensure_tproxy_started
+    NFT_QUERY_STATUS=1
+    assert_status 1 ensure_tproxy_started
+    assert_calls "systemctl restart tproxy-routing.service" 2
+    NFT_QUERY_STATUS=0 ENABLED_STATE=disabled
+    assert_status 0 ensure_tproxy_started
+    assert_calls "systemctl restart tproxy-routing.service" 2
+    assert_calls "systemctl start " 0
+)
 
 test_tproxy_retry() (
     # shellcheck source=../scripts/monitor-uplink.sh
@@ -533,18 +806,14 @@ test_delete_managed_default_routes() (
 test_disable_tproxy() (
     # shellcheck source=../scripts/disable-tproxy.sh
     source "$ROOT_DIR/scripts/disable-tproxy.sh"
-    mock_firewall
+    mock_nft
     ip() {
         printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
         [[ $* == "route flush table "* ]]
     }
-    printf '%s\n' \
-        '-A PREROUTING -j DOCKER' \
-        '-A PREROUTING -i wan0 -m comment --comment "faure-tproxy-dns" -j REDIRECT' >"$TEST_DIR/rules"
     disable_tproxy >/dev/null
-    assert_equal '-A PREROUTING -j DOCKER' "$(cat "$TEST_DIR/rules")"
-    assert_calls "iptables -t mangle -F $CHAIN_NAME" 1
-    assert_calls "iptables -t mangle -X $CHAIN_NAME" 1
+    assert_equal $'table ip faure_tproxy\ndelete table ip faure_tproxy' "$(cat "$TEST_DIR/rules")"
+    assert_calls "nft -f -" 1
     assert_calls "ip rule del priority $PRIO_TPROXY" 1
     assert_calls "ip rule del lookup $TPROXY_TABLE" 1
     assert_calls "ip route flush table $TPROXY_TABLE" 1
@@ -560,37 +829,7 @@ test_disable_multipath_with_netplan() (
     UPLINK_STATE_FILE="$TEST_DIR/uplink_status"
     printf 'BOTH\n' >"$UPLINK_STATE_FILE"
 
-    iptables() {
-        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
-        case "$*" in
-            "-t mangle -S PREROUTING")
-                printf '%s\n' '-P PREROUTING ACCEPT' '-A PREROUTING -j MULTIPATH_MARK'
-                ;;
-            "-t nat -S POSTROUTING")
-                printf '%s\n' '-P POSTROUTING ACCEPT' \
-                    '-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE' \
-                    '-A POSTROUTING -o wan0 -m comment --comment faure-multipath-masq -j MASQUERADE'
-                ;;
-            "-t mangle -S POSTROUTING")
-                printf '%s\n' '-P POSTROUTING ACCEPT' \
-                    '-A POSTROUTING -o wan0 -j TTL --ttl-set 65'
-                ;;
-            "-t mangle -D OUTPUT "* | "-t nat -D POSTROUTING -o wan0 -j MASQUERADE" | "-t nat -D POSTROUTING -o wan1 -j MASQUERADE")
-                return 1
-                ;;
-            *) return 0 ;;
-        esac
-    }
-    ip6tables() {
-        printf 'ip6tables %s\n' "$*" >>"$TEST_DIR/calls"
-        case "$*" in
-            "-t mangle -S POSTROUTING")
-                printf '%s\n' '-P POSTROUTING ACCEPT' \
-                    '-A POSTROUTING -o wan0 -j HL --hl-set 65'
-                ;;
-            *) return 0 ;;
-        esac
-    }
+    mock_nft
     netplan() {
         printf 'netplan %s\n' "$*" >>"$TEST_DIR/calls"
         NETPLAN_APPLIED=1
@@ -616,13 +855,8 @@ test_disable_multipath_with_netplan() (
     }
 
     disable_multipath 1 >/dev/null
-    assert_calls "iptables -t mangle -D PREROUTING -j MULTIPATH_MARK" 1
-    assert_calls "iptables -t mangle -F MULTIPATH_MARK" 1
-    assert_calls "iptables -t mangle -X MULTIPATH_MARK" 1
-    assert_calls "iptables -t nat -D POSTROUTING -o wan0 -m comment --comment faure-multipath-masq -j MASQUERADE" 1
-    assert_calls "docker0" 0
-    assert_calls "iptables -t mangle -D POSTROUTING -o wan0 -j TTL --ttl-set 65" 1
-    assert_calls "ip6tables -t mangle -D POSTROUTING -o wan0 -j HL --hl-set 65" 1
+    assert_calls "nft -f -" 1
+    assert_equal $'table inet faure_multipath\ndelete table inet faure_multipath' "$(cat "$TEST_DIR/rules")"
     assert_calls "ip route flush table $TABLE1" 1
     assert_calls "ip route flush table $TABLE2" 1
     assert_calls "netplan apply" 1
@@ -636,19 +870,7 @@ test_disable_multipath_fallback_and_single_nic() (
     source "$ROOT_DIR/scripts/disable-multipath.sh"
     UPLINK_STATE_FILE="$TEST_DIR/uplink_status"
 
-    iptables() {
-        case "$3" in
-            -S) printf '%s\n' "-P $4 ACCEPT" ;;
-            -D) return 1 ;;
-            *) return 0 ;;
-        esac
-    }
-    ip6tables() {
-        case "$3" in
-            -S) printf '%s\n' "-P $4 ACCEPT" ;;
-            *) return 0 ;;
-        esac
-    }
+    mock_nft
     ip() {
         printf 'ip %s\n' "$*" >>"$TEST_DIR/calls"
         case "$*" in
@@ -689,13 +911,13 @@ test_disable_multipath_fallback_and_single_nic() (
     assert_calls "ip -4 route del default" 0
     assert_calls "ip -4 route replace default" 0
 
-    # No IPs/gateways at all: still succeeds without error.
+    # Cleanup succeeds, but an unavailable default route must not report success.
     : >"$TEST_DIR/calls"
     IP1_ADDR="" IP2_ADDR="" GW1_MAIN="" GW2_TBL="" MAIN_DEFAULTS=""
-    assert_status 0 disable_multipath 0
+    assert_status 1 disable_multipath 0
 )
 
-test_disable_network_services_and_blocks() (
+test_disable_network_services() (
     # shellcheck source=../scripts/disable-network.sh
     source "$ROOT_DIR/scripts/disable-network.sh"
     systemctl() {
@@ -745,28 +967,54 @@ test_disable_network_services_and_blocks() (
     stop_faure_services 0 >/dev/null
     assert_calls "systemctl stop " 3
     assert_calls "systemctl disable " 0
+)
 
-    # Traffic-limit FORWARD DROP cleanup (IPv4 + IPv6, respecting one-NIC mode).
-    : >"$TEST_DIR/calls"
-    iptables() {
-        printf 'iptables %s\n' "$*" >>"$TEST_DIR/calls"
-        return 1
-    }
-    ip6tables() {
-        printf 'ip6tables %s\n' "$*" >>"$TEST_DIR/calls"
-        return 1
-    }
-    clear_uplink_traffic_blocks >/dev/null
-    assert_calls "iptables -D FORWARD -i wan0 -j DROP" 1
-    assert_calls "iptables -D FORWARD -o wan0 -j DROP" 1
-    assert_calls "iptables -D FORWARD -i wan1 -j DROP" 1
-    assert_calls "ip6tables -D FORWARD -o wan1 -j DROP" 1
+test_nft_verification_query_failure() (
+    # shellcheck source=../scripts/verify-network.sh
+    source "$ROOT_DIR/scripts/verify-network.sh"
+    nft() { return 1; }
+    assert_status 1 check_nftables
+    assert_equal 1 "$FAIL_COUNT"
+)
 
-    : >"$TEST_DIR/calls"
-    IF2=""
-    clear_uplink_traffic_blocks >/dev/null
-    assert_calls "iptables -D FORWARD -i wan0 -j DROP" 1
-    assert_calls "wan1" 0
+test_policy_verification_checks_selectors() (
+    # shellcheck source=../scripts/verify-network.sh
+    source "$ROOT_DIR/scripts/verify-network.sh"
+    RULES='90: from all fwmark 0x100 lookup 100'
+    check_rule 90 100 'from all fwmark 0x100' "WAN rule" >/dev/null
+    assert_equal 0 "$FAIL_COUNT"
+    RULES='90: from all fwmark 0x200 lookup 100'
+    check_rule 90 100 'from all fwmark 0x100' "WAN rule" >/dev/null
+    assert_equal 1 "$FAIL_COUNT"
+    RULES='90: from all fwmark 0x100 lookup 999'
+    check_rule 90 100 'from all fwmark 0x100' "WAN rule" >/dev/null
+    assert_equal 2 "$FAIL_COUNT"
+    RULES='100: from 192.0.2.9 lookup 100'
+    check_rule 100 100 'from 192\.0\.2\.2(/32)?' "Source rule" >/dev/null
+    assert_equal 3 "$FAIL_COUNT"
+    RULES='90: from all fwmark 0x100/0xff lookup 100'
+    check_mark_rule 90 0x100 100 >/dev/null
+    assert_equal 4 "$FAIL_COUNT"
+)
+
+test_table_verification_checks_current_uplink() (
+    # shellcheck source=../scripts/verify-network.sh
+    source "$ROOT_DIR/scripts/verify-network.sh"
+    get_ip() { printf '192.0.2.2\n'; }
+    get_gateway() { printf '192.0.2.1\n'; }
+    ip() {
+        case "$*" in
+            "-4 route show table 100 default") printf '%s\n' "$ROUTE" ;;
+            "route get "*) return 0 ;;
+            *) return 99 ;;
+        esac
+    }
+    ROUTE='default via 192.0.2.1 dev wan0 src 192.0.2.2'
+    check_table_default 100 wan0 >/dev/null
+    assert_equal 0 "$FAIL_COUNT"
+    ROUTE='default via 192.0.2.1 dev wan1 src 192.0.2.2'
+    check_table_default 100 wan0 >/dev/null
+    assert_equal 1 "$FAIL_COUNT"
 )
 
 tests=(
@@ -783,17 +1031,27 @@ tests=(
     test_probe_without_gateway
     test_probe_cleanup_failure
     test_probe_termination_cleanup
-    test_delete_quoted_rules
-    test_delete_preserves_concurrent_inserts
-    test_dns_cleanup_idempotent
-    test_firewall_errors
-    test_optional_ipv6_cleanup
-    test_tproxy_chain_bypasses_dns
+    test_multipath_nft_generation
+    test_multipath_single_and_inactive_uplink
+    test_default_route_rejects_invalid_mode_settings
+    test_default_route_modes_and_single_uplink
+    test_nft_config_validation
+    test_routing_config_validation
+    test_cleanup_rejects_unsafe_config
+    test_invalid_ttl_rejected_before_rendering
+    test_nft_errors_preserve_routing
+    test_tproxy_rules_scoped
+    test_traffic_block_transactions
+    test_traffic_limit_bounds_and_overflow
+    test_traffic_counter_read_failure
+    test_tproxy_setup_prerequisites
     test_all_listener_protocols
     test_listener_query_failure
     test_listener_deadline
     test_tproxy_config_validation
     test_monitor_address_changes
+    test_monitor_missing_firewall_tables
+    test_active_tproxy_missing_table_recovery
     test_tproxy_retry
     test_tproxy_disabled_or_active
     test_routing_restart_failures
@@ -802,7 +1060,10 @@ tests=(
     test_disable_tproxy
     test_disable_multipath_with_netplan
     test_disable_multipath_fallback_and_single_nic
-    test_disable_network_services_and_blocks
+    test_disable_network_services
+    test_nft_verification_query_failure
+    test_policy_verification_checks_selectors
+    test_table_verification_checks_current_uplink
 )
 
 for test in "${tests[@]}"; do

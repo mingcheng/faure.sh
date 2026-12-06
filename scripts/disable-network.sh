@@ -13,7 +13,7 @@
 # File Created: 2026-12-05 23:00:00
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 
 set -o errexit -o nounset -o pipefail
@@ -83,13 +83,6 @@ stop_faure_services() {
     fi
 }
 
-clear_uplink_traffic_blocks() {
-    clear_traffic_limit_block "$IF1"
-    if secondary_uplink_configured; then
-        clear_traffic_limit_block "$IF2"
-    fi
-}
-
 main() {
     local manage_systemd=1 disable_units=1 use_netplan=1
 
@@ -117,10 +110,10 @@ main() {
         shift
     done
 
-    if [ "$(id -u)" -ne 0 ]; then
-        log_error "This script must be run as root."
-        return 1
-    fi
+    require_root || return 1
+    require_commands nft ip || return 1
+    validate_routing_config || return 1
+    validate_uplink_interfaces || return 1
 
     log_info "Disabling faure.sh network configuration..."
 
@@ -130,13 +123,14 @@ main() {
 
     "$SCRIPT_DIR/disable-tproxy.sh"
 
+    # Clear quota blocks even if restoring a default route later fails.
+    nft_delete_table inet faure_traffic
+
     if [ "$use_netplan" -eq 0 ]; then
         "$SCRIPT_DIR/disable-multipath.sh" --no-netplan
     else
         "$SCRIPT_DIR/disable-multipath.sh"
     fi
-
-    clear_uplink_traffic_blocks
 
     log_info "Default network configuration restored."
     log_info "Note: /etc/sysctl.d/ tunings and /etc/faure/config.sh were preserved."

@@ -12,13 +12,11 @@
 # File Created: 2026-12-05 23:00:00
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 #
 # Docker compatibility notes:
-#  * Never flushes builtin iptables chains.
-#  * Removes only MULTIPATH_MARK, the mangle/OUTPUT CONNMARK restore rule,
-#    faure-tagged/uplink MASQUERADE rules, and WAN TTL/HL rewrite rules.
+#  * Removes only table inet faure_multipath and our policy routing.
 #  * Does not disable net.ipv4.ip_forward so Docker bridge networking stays up.
 
 set -o errexit -o nounset -o pipefail
@@ -31,7 +29,7 @@ usage() {
     cat <<'EOF'
 Usage: disable-multipath.sh [--no-netplan] [-h|--help]
 
-Remove multipath routing tables, policy rules, MULTIPATH_MARK/NAT/TTL rules,
+Remove multipath routing tables, policy rules, nftables marking/NAT/TTL rules,
 and restore the default IPv4 main routing table.
 
 Options:
@@ -93,15 +91,11 @@ install_fallback_default_route() {
 }
 
 cleanup_multipath_rules() {
-    local -a uplinks=("$@")
-    local prio tbl iface
+    local prio tbl
+    validate_routing_config || return 1
 
-    log_info "Removing MULTIPATH_MARK and CONNMARK iptables rules..."
-    delete_rules iptables mangle PREROUTING '-j MULTIPATH_MARK( |$)'
-    iptables -t mangle -F MULTIPATH_MARK 2>/dev/null || true
-    iptables -t mangle -X MULTIPATH_MARK 2>/dev/null || true
-    while iptables -t mangle -D OUTPUT -j CONNMARK --restore-mark 2>/dev/null; do :; done
-    while iptables -t mangle -D OUTPUT -m connmark ! --mark 0 -j CONNMARK --restore-mark 2>/dev/null; do :; done
+    log_info "Removing nftables multipath marking, NAT and TTL/Hop-Limit rules..."
+    nft_delete_table inet faure_multipath || return 1
 
     log_info "Removing multipath policy routing rules and tables..."
     for prio in "$PRIO_MARK1" "$PRIO_MARK2" "$PRIO_SRC1" "$PRIO_SRC2"; do
@@ -112,17 +106,11 @@ cleanup_multipath_rules() {
         ip route flush table "$tbl" 2>/dev/null || true
     done
 
-    log_info "Removing faure.sh NAT MASQUERADE rules..."
-    delete_rules iptables nat POSTROUTING "--comment \"?${FAURE_MULTIPATH_MASQ_TAG}\"?( |$)"
-    for iface in "${uplinks[@]}"; do
-        while iptables -t nat -D POSTROUTING -o "$iface" -j MASQUERADE 2>/dev/null; do :; done
-    done
-
-    log_info "Clearing TTL/Hop-Limit bypass rules..."
-    clear_ttl_bypass --all
-
     if [ -n "${UPLINK_STATE_FILE:-}" ] && [ -f "$UPLINK_STATE_FILE" ]; then
-        rm -f "$UPLINK_STATE_FILE"
+        if ! rm -f "$UPLINK_STATE_FILE"; then
+            log_error "Could not remove uplink state file: $UPLINK_STATE_FILE"
+            return 1
+        fi
         log_info "Removed uplink state file: $UPLINK_STATE_FILE"
     fi
 }
@@ -174,7 +162,8 @@ restore_default_routes() {
         fi
     fi
     if [ "$restored" -eq 0 ] && ! ip -4 route show default 2>/dev/null | grep -q '^default'; then
-        log_warn "No usable uplink gateway found to install a fallback default route."
+        log_error "Multipath state was removed, but no usable default route could be restored."
+        return 1
     fi
 }
 
@@ -182,6 +171,8 @@ disable_multipath() {
     local use_netplan=${1:-1}
     local -a configured_uplinks=("$IF1")
     local ip1="" gw1="" ip2="" gw2=""
+    validate_routing_config || return 1
+    validate_uplink_interfaces || return 1
 
     if secondary_uplink_configured; then
         configured_uplinks+=("$IF2")
@@ -200,7 +191,7 @@ disable_multipath() {
         fi
     fi
 
-    cleanup_multipath_rules "${configured_uplinks[@]}"
+    cleanup_multipath_rules || return 1
     restore_default_routes "$use_netplan" "$ip1" "$gw1" "$ip2" "$gw2" "${configured_uplinks[@]}"
 }
 
@@ -225,21 +216,11 @@ main() {
         shift
     done
 
-    if [ "$(id -u)" -ne 0 ]; then
-        log_error "This script must be run as root."
-        return 1
-    fi
-
-    local cmd
-    for cmd in iptables ip; do
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-            log_error "Command '$cmd' is required but not found."
-            return 1
-        fi
-    done
+    require_root || return 1
+    require_commands nft ip || return 1
 
     log_info "Disabling multipath routing..."
-    disable_multipath "$use_netplan"
+    disable_multipath "$use_netplan" || return 1
     log_info "Multipath routing disabled and default network routing restored."
 }
 

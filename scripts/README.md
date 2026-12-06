@@ -1,214 +1,277 @@
 # Scripts Directory
 
-Utility scripts for setting up, monitoring, and verifying the network
-configuration (multipath uplinks, transparent proxy, kernel parameters,
-traffic accounting) of the **faure.sh** project.
-
-All scripts are Bash (`#!/usr/bin/env bash`) and are designed to be invoked either
-directly from the command line or from `systemd` units shipped under
-[`../systemd/`](../systemd).
-
----
+Bash helpers for a Debian/Ubuntu IPv4 gateway: dual-WAN routing, native
+nftables TProxy, DNS redirection, TTL/Hop-Limit normalization and traffic quotas.
+Configuration and shared helpers live in this directory; systemd units live in
+[../systemd/](../systemd/).
 
 ## File Layout
 
-| File                                                   | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`config.sh`](config.sh)                               | Single source of truth for **all** tunables (interfaces, networks, route tables, fwmarks, TProxy port, etc.). Sourced by every other script via `utils.sh`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| [`utils.sh`](utils.sh)                                 | Shared logging (`log_info` / `log_warn` / `log_error`; `use_report_logging` switches the verifiers to `[PASS]` / `[FAIL]` labels; colors only on a TTY and never with `NO_COLOR`), network helpers (`get_ip`, `get_subnet`, `get_gateway`, `check_connectivity`, `wait_for_ip`, `secondary_uplink_configured`, `secondary_uplink_enabled`, `uplink_state`, `delete_managed_default_routes`), iptables rule helpers (`find_rules` / `delete_rules`, `cleanup_tproxy_firewall`, `clear_traffic_limit_block`) and the per-uplink TTL / Hop-Limit normalizer (`apply_ttl_bypass` / `clear_ttl_bypass` / `ttl_bypass_enabled` / `egress_rewrite_rules`). Sources `config.sh` automatically.     |
-| [`setup-multipath.sh`](setup-multipath.sh)             | Builds the dual-uplink load-balancing routing tables, policy rules, `MULTIPATH_MARK` mangle chain (CONNMARK based), and default route, then installs `MASQUERADE` and TTL / Hop-Limit normalization on every *configured* uplink (also inactive ones, so a reconnecting USB tether is covered immediately). Persists the uplink state for `monitor-uplink.sh`.                                                                                                                                                                                                                                                                                                                             |
-| [`disable-multipath.sh`](disable-multipath.sh)         | Tears down multipath tables (`TABLE1`/`TABLE2`), policy rules, `MULTIPATH_MARK` / `CONNMARK` rules, `faure-multipath-masq` NAT rules, TTL / Hop-Limit rules, and `$UPLINK_STATE_FILE`, then restores default IPv4 routing (via `netplan apply` when available, with a non-multipath fallback route so connectivity is preserved). Accepts `--no-netplan`. **Docker-safe** and idempotent.                                                                                                                                                                                                                                                                                                  |
-| [`setup-tproxy.sh`](setup-tproxy.sh)                   | Installs the Mihomo / Clash transparent-proxy chain (`MIHOMO_TPROXY` in `mangle`) plus a LAN-scoped DNS REDIRECT in `nat`. **Docker-safe** (see below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| [`disable-tproxy.sh`](disable-tproxy.sh)               | Removes the TProxy `MIHOMO_TPROXY` mangle chain, `PREROUTING` jump, `faure-tproxy-dns` DNS REDIRECT rules, policy rule (`PRIO_TPROXY`), and `TPROXY_TABLE` routes without touching Docker chains. Idempotent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| [`disable-network.sh`](disable-network.sh)             | One-shot rollback script: stops and disables `faure.sh` systemd units (`--keep-enabled` keeps boot enablement, `--no-systemd` skips systemd), runs `disable-tproxy.sh` and `disable-multipath.sh` (forwarding `--no-netplan`), and clears any `monitor-traffic-limit.sh` `FORWARD DROP` rules on configured uplinks. Preserves `/etc/sysctl.d/` and `/etc/faure/config.sh`.                                                                                                                                                                                                                                                                                                                |
-| [`monitor-uplink.sh`](monitor-uplink.sh)               | Reapplies multipath at most once per run when a routing table/default route is missing, an interface's IP/gateway changed, or the probed state (`BOTH` / `IF1_ONLY` / `IF2_ONLY` / `NONE`) differs from the last successful setup. Independently retries an enabled but inactive TProxy service, even with unchanged uplinks; leaves disabled/masked units alone. Service failures produce a non-zero exit status.                                                                                                                                                                                                                                                                         |
-| [`monitor-traffic-limit.sh`](monitor-traffic-limit.sh) | Per-interface monthly traffic cap. Uses `vnstat` (JSON, or `--oneline` month total) when available, falls back to `/sys/class/net/*/statistics`. Hard-blocks forwarding (IPv4, plus IPv6 when available) while over the cap, re-asserting the rules on every run so the block survives reboots; optional alert script is called once per transition as `<script> <WARNING\|BLOCK> <iface> <usage_gb> <limit_gb>`. Traffic proxied by Mihomo (router-originated) is **not** blocked.                                                                                                                                                                                                        |
-| [`check-balance.sh`](check-balance.sh)                 | One-shot helper that samples TX/RX counters on two interfaces over N seconds and reports the upload/download split.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| [`verify-network.sh`](verify-network.sh)               | Run-time verification of multipath default route, policy rules, mangle chains, TProxy (chain, hook, rule, table — skipped with a warning when TProxy is not installed), TTL rewrite and per-interface internet connectivity. Exits non-zero on any FAIL.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| [`verify-kernel.sh`](verify-kernel.sh)                 | Parses every `*.conf` under [`../sysctl.d/`](../sysctl.d) and compares each `key = value` against the live value in `/proc/sys` (no `sysctl` binary or root needed). Reports PASS / FAIL / MISSING with a non-zero exit on any mismatch, and names other system sysctl.d files that set a mismatched key (`also set in: …`).                                                                                                                                                                                                                                                                                                                                                               |
-
----
+| File | Purpose |
+| ---- | ------- |
+| [config.sh](config.sh) | Defaults and external override loading |
+| [utils.sh](utils.sh) | Logging, network discovery/probes, shared uplink-state checks, bounded config validation, nftables transactions and cleanup |
+| [setup-multipath.sh](setup-multipath.sh) | Per-uplink routes/rules, ECMP or failover default route, `inet faure_multipath`, and uplink-state persistence |
+| [disable-multipath.sh](disable-multipath.sh) | Remove multipath state and restore OS/default routing; supports `--no-netplan` |
+| [setup-tproxy.sh](setup-tproxy.sh) | Listener readiness, `ip faure_tproxy`, DNS redirection and local-delivery policy routing |
+| [disable-tproxy.sh](disable-tproxy.sh) | Remove the TProxy table and policy routing without affecting other firewall tables |
+| [disable-network.sh](disable-network.sh) | Stop/disable routing units, remove all three owned nftables tables and restore default routes |
+| [monitor-uplink.sh](monitor-uplink.sh) | Repair uplink/routing changes and missing owned nftables tables; recover enabled TProxy services |
+| [monitor-traffic-limit.sh](monitor-traffic-limit.sh) | Persistent monthly per-interface accounting and IPv4/IPv6 forwarding blocks |
+| [check-balance.sh](check-balance.sh) | Sample upload/download distribution across two interfaces |
+| [verify-network.sh](verify-network.sh) | Read-only routing, nftables hook/rule and per-uplink connectivity checks |
+| [verify-kernel.sh](verify-kernel.sh) | Compare every key in [../sysctl.d/](../sysctl.d/) with the running kernel |
 
 ## Configuration
 
-All tunables live in [`config.sh`](config.sh). The file ships with sane
-defaults for a typical two-uplink router, but you should **not** edit it
-directly when deploying — drop a fragment at one of the override locations
-below and only redefine what you need:
+Do not edit [config.sh](config.sh) on deployed systems. Put overrides in the
+first applicable location:
 
-1. The path in the `FAURE_CONFIG` environment variable
-2. `/etc/faure/config.sh`   *(preferred system-wide override)*
-3. `/etc/default/faure`     *(Debian-style alternative)*
+1. `$FAURE_CONFIG`
+2. `/etc/faure/config.sh` (recommended)
+3. `/etc/default/faure`
 
-Precedence is: override file > environment variables > defaults in
-`config.sh`. `LAN_IF` is resolved after the override, so changing `IF1`
-there also changes the default `LAN_IF`.
+Precedence: override file > environment > defaults. `LAN_IF` is resolved after
+overrides, so changing `IF1` also changes its default.
 
-Example `/etc/faure/config.sh`:
-
-```sh
+```bash
 export IF1="enp1s0"
 export IF2="enx001122334455"
-export LAN_NET="10.0.0.0/24"
-export TPROXY_PORT="7893"
-```
-
-For a one-NIC side-router, disable the secondary uplink explicitly:
-
-```sh
-export IF1="enp1s0"
-export IF2=""
-export LAN_IF="$IF1"
 export LAN_NET="192.168.1.0/24"
+export TPROXY_PORT="8848"
+export TPROXY_DNS_PORT="53"
 ```
 
-Variables of note:
+For a one-NIC side-router, use `export IF2=""` or `export IF2="$IF1"`.
+For active/standby egress, set `MULTIPATH_MODE=failover` and `PRIMARY_IF=IF1`
+or `IF2`. The mode and weights only matter when both uplinks are healthy.
 
-| Variable                                                            | Default                        | Used by                                                                                                                                                                |
-| ------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `IF1`, `IF2`                                                        | `eth0`, `eth1`                 | All multipath / verification scripts; set `IF2=""` or `IF2="$IF1"` for one-NIC side-router mode                                                                        |
-| `LAN_IF`                                                            | `$IF1`                         | `setup-tproxy.sh` (LAN-facing NIC)                                                                                                                                     |
-| `LAN_NET`                                                           | `192.168.1.0/24`               | TProxy + multipath bypass                                                                                                                                              |
-| `TABLE1`, `TABLE2`                                                  | `100`, `101`                   | Multipath routing tables                                                                                                                                               |
-| `MARK1`, `MARK2`                                                    | `0x100`, `0x200`               | Multipath fwmarks                                                                                                                                                      |
-| `WEIGHT1`, `WEIGHT2`                                                | `1`, `1`                       | Per-uplink ECMP weights (only used when `MULTIPATH_MODE=balance` and both uplinks are UP)                                                                              |
-| `MULTIPATH_MODE`                                                    | `balance`                      | `balance` = weighted ECMP; `failover` = active/standby. Only takes effect when **both** uplinks are UP — single-uplink scenarios always use the lone available uplink. |
-| `PRIMARY_IF`                                                        | `IF1`                          | Which logical interface is primary in `failover` mode (`IF1` or `IF2`)                                                                                                 |
-| `TPROXY_PORT`                                                       | `8848`                         | Mihomo TProxy port; TCP and UDP listeners required; decimal integer in 1..65535                                                                                        |
-| `TPROXY_DNS_PORT`                                                   | `53`                           | Local DNS REDIRECT port; TCP and UDP listeners required; decimal integer in 1..65535                                                                                   |
-| `TPROXY_WAIT_TIMEOUT`                                               | `300`                          | Non-negative integer seconds to wait for all four listeners; `0` checks once without waiting (keep below `TimeoutStartSec=360` of `tproxy-routing.service`)            |
-| `TPROXY_WAIT_INTERVAL`                                              | `2`                            | Positive integer poll interval in seconds; the final sleep is capped by the remaining timeout                                                                          |
-| `TPROXY_TABLE`                                                      | `200`                          | TProxy routing table                                                                                                                                                   |
-| `TPROXY_MARK`                                                       | `0x1`                          | TProxy fwmark                                                                                                                                                          |
-| `CHAIN_NAME`                                                        | `MIHOMO_TPROXY`                | TProxy mangle chain                                                                                                                                                    |
-| `IF1_GW_FALLBACK`                                                   | `172.16.1.1`                   | Last-resort gateway when DHCP/route detection fails on `IF1`; set empty to disable                                                                                     |
-| `PRIO_MARK1`, `PRIO_MARK2`, `PRIO_TPROXY`, `PRIO_SRC1`, `PRIO_SRC2` | `90`, `91`, `99`, `100`, `101` | `ip rule` priorities (fwmark, TProxy and source-based rules)                                                                                                           |
-| `UPLINK_STATE_FILE`                                                 | `/run/uplink_status`           | State persistence for `monitor-uplink.sh`                                                                                                                              |
-| `TTL_BYPASS_ENABLED`                                                | `1`                            | Master switch for the WAN-egress TTL / IPv6 Hop-Limit rewrite (tethering-detection bypass). Set to `0` to disable.                                                     |
-| `TTL_BYPASS_VALUE`                                                  | `65`                           | Egress TTL / Hop-Limit value (1..255). `65` mimics a phone forwarding tethered traffic; `64` mimics direct phone egress.                                               |
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `IF1`, `IF2` | `eth0`, `eth1` | Managed uplinks; an empty/identical `IF2` selects one-NIC mode |
+| `LAN_IF` | `$IF1` | LAN ingress interface; may also be the primary uplink |
+| `LAN_NET` | `192.168.1.0/24` | Canonical IPv4 LAN subnet for interception/WAN-mark bypass; `/32` is supported |
+| `TABLE1`, `TABLE2` | `100`, `101` | Distinct private numeric IPv4 routing-table IDs, separate from `TPROXY_TABLE` |
+| `MARK1`, `MARK2` | `0x100`, `0x200` | WAN connection marks; distinct from each other and `TPROXY_MARK` |
+| `WEIGHT1`, `WEIGHT2` | `1`, `1` | Decimal ECMP weights in 1..256; only used with two healthy uplinks in `balance` mode |
+| `MULTIPATH_MODE` | `balance` | `balance` or `failover` when both uplinks are UP |
+| `PRIMARY_IF` | `IF1` | Preferred logical uplink in `failover` mode |
+| `TPROXY_PORT` | `8848` | IPv4 TCP/UDP transparent-proxy listener |
+| `TPROXY_DNS_PORT` | `53` | IPv4 TCP/UDP DNS listener for LAN port-53 redirects |
+| `TPROXY_WAIT_TIMEOUT` | `300` | Non-negative integer seconds; `0` checks once without waiting |
+| `TPROXY_WAIT_INTERVAL` | `2` | Positive integer poll interval; final sleep is capped by the deadline |
+| `TPROXY_TABLE` | `200` | Private numeric IPv4 local-delivery routing-table ID |
+| `TPROXY_MARK` | `0x1` | Packet mark selecting the local-delivery table |
+| `CHAIN_NAME` | `MIHOMO_TPROXY` | Regular chain in `ip faure_tproxy`; 1..64 characters, starting with a letter or underscore, then letters/digits/underscores/hyphens |
+| `IF1_GW_FALLBACK` | `172.16.1.1` | Last-resort primary gateway; empty disables the fallback |
+| `PRIO_MARK1`, `PRIO_MARK2` | `90`, `91` | WAN fwmark policy-rule priorities |
+| `PRIO_TPROXY` | `99` | TProxy fwmark policy-rule priority |
+| `PRIO_SRC1`, `PRIO_SRC2` | `100`, `101` | Uplink source-address policy-rule priorities |
+| `UPLINK_STATE_FILE` | `/run/uplink_status` | State written only after successful multipath setup |
+| `TTL_BYPASS_ENABLED` | `1` | Enable WAN TTL/Hop-Limit normalization; `0` removes both; also accepts `true`/`false`, `yes`/`no`, `on`/`off` |
+| `TTL_BYPASS_VALUE` | `65` | Decimal value in 1..255; invalid enabled values fail before routing changes |
 
----
+Ports must be decimal integers in 1..65535. Marks must be non-zero 32-bit decimal
+or `0x` hexadecimal integers. Decimal settings reject leading zeroes to avoid
+Bash's octal interpretation. Interface names are limited to 1..15 letters,
+digits, `_`, `.`, `:`, `@`, `-`; `.` and `..` are rejected.
+`CHAIN_NAME` must not collide with `prerouting`, `dstnat` or `bypass_ipv4`.
+Routing-table IDs must be in 1..4294967295, excluding system tables 253, 254 and
+255; named aliases such as `main` are not accepted. All five rule priorities
+must be distinct and in 1..32765, after the local-table rule and before the
+main/default rules. Both WAN fwmark priorities and the TProxy priority must
+precede both source-rule priorities. These invariants also protect teardown
+from accidentally flushing a system table. They apply even in one-NIC mode
+because teardown removes stale secondary-uplink state.
+
+Reserve these tables, priorities and marks exclusively for this project.
+Before changing routing-table IDs, tear down with the old configuration:
+the new configuration cannot identify previously used table IDs.
+
+TProxy and DNS listeners must accept both TCP and UDP on LAN-reachable IPv4
+addresses. Readiness checks confirm listening ports, not application health or
+correct bind addresses. Keep `TPROXY_WAIT_TIMEOUT` below the service's
+`TimeoutStartSec=360`, leaving time for setup.
 
 ## Usage
 
-```sh
-# One-shot bring-up (run as root)
+Run these from the scripts directory on the target gateway:
+
+```bash
 sudo ./setup-multipath.sh
 sudo ./setup-tproxy.sh
 
-# Disable / restore default network configuration (run as root)
-sudo ./disable-network.sh                # stops & disables units, tears down TProxy/multipath/blocks
-sudo ./disable-network.sh --keep-enabled # temporary disable without disabling units at boot
-sudo ./disable-tproxy.sh                 # remove TProxy rules only
-sudo ./disable-multipath.sh              # remove multipath/NAT/TTL rules & restore default routes
-sudo ./disable-multipath.sh --no-netplan # restore default routes without calling netplan apply
-
-# Health checks
-sudo ./monitor-uplink.sh                 # safe to run every minute
-sudo ./verify-network.sh                 # iptables checks need root
+sudo ./verify-network.sh
 ./verify-kernel.sh
+./check-balance.sh eth0 eth1 30
 
-# Diagnostics
-./check-balance.sh eth0 eth1 30          # 30-second TX/RX split sample
+sudo ./disable-network.sh
+sudo ./disable-network.sh --keep-enabled # stop units, but preserve boot enablement
+sudo ./disable-network.sh --no-systemd   # caller manages service lifecycle
+sudo ./disable-network.sh --no-netplan   # use fallback default routes
+sudo ./disable-tproxy.sh
+sudo ./disable-multipath.sh --no-netplan
 
-# Traffic accounting (typically driven by a systemd timer)
 sudo ./monitor-traffic-limit.sh eth1 1000 80 /opt/alert.sh
 ```
 
-Both `setup-multipath.sh` and `setup-tproxy.sh` are idempotent — they clean
-up their own previous state before re-installing rules, so they can be
-re-run at any time without leaving stale artifacts. `setup-tproxy.sh` finds
-its `PREROUTING` jump by target and its DNS `REDIRECT` rules by the
-`faure-tproxy-dns` comment, so changing `LAN_IF` / `LAN_NET` does not leave
-the old rules behind.
+Pause separately scheduled quota jobs before rollback, or they can recreate
+their table. Rollback preserves `/etc/faure/config.sh`, sysctl tunings and IP
+forwarding, and does not flush Docker's firewall. If neither OS-managed nor
+fallback default routing can be restored, rollback exits non-zero after
+cleanup. The combined teardown clears quota blocks before route restoration,
+so an unavailable gateway cannot leave a stale forwarding block behind.
 
-Gateway discovery prefers main-table DHCP/netplan defaults over cached
-per-uplink routes, so a lease renewal can change the gateway without being
-hidden by the old table. The monitor also detects stale source addresses.
-Connectivity probes add temporary host routes without replacing existing
-ones and remove only the routes they created, including on catchable
-termination. If a probe route cannot be added, only interface-bound ICMP
-is used; the unbound TCP fallback is skipped.
+Setup validates a complete batch with `nft --check` before routing mutations,
+then atomically replaces only its own table. Re-running with different
+interfaces, ports, chain names or TTL settings leaves no stale nftables rules.
+A failed nftables transaction leaves the previous table intact; there is no
+delete-first window. Policy routing uses separate `ip` operations: atomic
+nftables replacement does **not** make the whole routing setup transactional.
+Default-route arguments are validated before removing existing defaults:
+invalid ECMP weights, an unknown mode or an invalid failover primary fail
+explicitly, rather than silently selecting a different mode. Settings for
+unused modes and single-uplink paths remain ignored.
 
-If no uplink passes the connectivity probe, `setup-multipath.sh` still keeps
-a default route via the first uplink that has a gateway (and records state
-`NONE`), so a probe false-negative never black-holes the LAN. If neither
-uplink has a gateway, setup fails before flushing any routing tables.
+Gateway discovery prefers fresh main-table DHCP/netplan routes over cached
+per-uplink routes. Probes add temporary host routes without replacing existing
+ones, remove only their own routes (including on catchable termination), and
+use TCP fallback only when a probe route was successfully added. If all probes
+fail, setup retains a default via an uplink with a usable gateway and records
+`NONE`. If neither gateway exists, it fails before flushing routing tables.
 
----
+### Traffic quotas
 
-## Docker Compatibility
+The monitor uses vnStat's current-month total (JSON, then `--oneline`) or local
+RX/TX byte deltas. Accounting lives under `/var/lib/faure/traffic`; a per-interface
+lock prevents duplicate accounting. The optional alert executable receives
+`<WARNING|BLOCK> <interface> <usage_gb> <limit_gb>` once per transition.
 
-These scripts are designed to coexist with a running Docker daemon. The
-guarantees are:
+Quota values are whole GiB (2^30 bytes); the CLI/alert field names retain `GB`
+for compatibility. `limit_gb` accepts 0..8589934591 (the signed 64-bit byte-counter
+limit), and `warning_percent` accepts 0..100. Zero quota blocks immediately.
+Inputs must be decimal integers without leading zeroes. Percentage arithmetic
+avoids an overflowing intermediate product even at the largest quota.
+Unreadable interface counters (for example after hot-unplug) fail the run
+without treating the missing sample as zero or updating saved accounting.
 
-* **`mangle` table only for routing logic.** Both the multipath
-  `MULTIPATH_MARK` chain and the TProxy `MIHOMO_TPROXY` chain live in
-  `mangle`, which Docker does not touch. Container port publishing
-  (handled by Docker in `nat/DOCKER`) is unaffected.
-* **No flushing of builtin chains.** The setup scripts never run
-  `iptables -F` against `PREROUTING` / `POSTROUTING` / `INPUT` / `FORWARD`
-  / `OUTPUT`. They only flush their own named chains. Docker's `DOCKER`,
-  `DOCKER-USER`, `DOCKER-ISOLATION-STAGE-*` chains remain untouched.
-* **Tightly scoped jumps.** TProxy rules in `mangle/PREROUTING` and DNS
-  REDIRECT rules in `nat/PREROUTING` are matched by
-  `-i $LAN_IF -s $LAN_NET`, so traffic from `docker0` / `br-*` bridges is
-  never hijacked. The DNS rules carry `-m comment --comment faure-tproxy-dns`
-  so cleanup never touches other `REDIRECT` rules.
-* **Append, don't insert.** `setup-tproxy.sh` uses `-A` for its
-  `PREROUTING` jump so Docker's `-j DOCKER` evaluates first; only
-  LAN-sourced traffic falls through to TProxy.
-* **Bypass list covers Docker subnets and DNS.** The TProxy bypass list includes
-  `172.16.0.0/12`, which contains the default Docker bridge address space,
-  so container destinations are never marked. Destinations owned by the
-  router itself (`-m addrtype --dst-type LOCAL`) and DNS queries (`TCP`/`UDP`
-  port 53, which are handled by `nat/PREROUTING REDIRECT`) are bypassed in
-  `mangle` as well.
-* **MASQUERADE coexistence.** `setup-multipath.sh` appends
-  `nat/POSTROUTING -o $IFx -m comment --comment faure-multipath-masq -j MASQUERADE`
-  rules and cleans them up by comment tag; these do not overlap with
-  Docker's `-s 172.17.0.0/16 ! -o docker0 -j MASQUERADE` rule.
+`inet faure_traffic` holds a shared `blocked_ifaces` set. Block/unblock operations
+are atomic and preserve every other interface's membership; repeated runs do not
+duplicate rules. Failure to update the firewall exits non-zero without recording
+a successful transition. A persisted block is restored on the next monitor run
+after reboot and cleared on the next month's first run or after raising the cap.
 
-The one **intentional** exception is `monitor-traffic-limit.sh`: when the
-monthly cap is hit, the script inserts `FORWARD -i $IFACE -j DROP` at the
-top of the builtin `FORWARD` chain. This deliberately preempts the jump
-to `DOCKER-USER` so that container egress through the capped uplink is
-also blocked. This is documented in-script.
+Only forwarded traffic is blocked, including container egress. Router-originated
+traffic and proxy-terminated connections are not covered. The uplink-health
+probe can still succeed on a quota-blocked interface, so a quota is not an
+automatic failover signal.
 
----
+## Nftables and Docker Coexistence
 
-## Recommended Systemd Wiring
+The native table layout follows the shell implementation in
+[faure.nix](https://github.com/mingcheng/faure.nix), adapted to this project's
+Debian/Ubuntu installer and LAN-only proxy behavior.
 
-The companion units in [`../systemd/`](../systemd) glue these scripts
-together at boot:
+| Owned table | Chain / hook | Priority | Purpose |
+| ----------- | ------------ | -------- | ------- |
+| `inet faure_multipath` | `prerouting` | `mangle - 10` (-160) | Restore connmarks, bypass LAN/DHCP, mark new WAN connections |
+| `inet faure_multipath` | `output` (route) | `mangle - 10` (-160) | Restore non-zero connmarks without clearing socket marks when connmark is zero |
+| `inet faure_multipath` | `postrouting_ttl` | `mangle` (-150) | IPv4 TTL and IPv6 Hop-Limit on configured uplinks |
+| `inet faure_multipath` | `postrouting_nat` | `srcnat + 10` (110) | IPv4 masquerade after Docker's normal source NAT |
+| `ip faure_tproxy` | `prerouting` | `mangle + 20` (-130) | LAN-scoped IPv4 TCP/UDP TProxy |
+| `ip faure_tproxy` | `dstnat` | `dstnat + 10` (-90) | LAN TCP/UDP DNS redirect after Docker's normal destination NAT |
+| `inet faure_traffic` | `forward` | `filter - 10` (-10) | Drop forwarded IPv4/IPv6 traffic on quota-blocked interfaces |
 
-* `multipath-routing.service` → runs `setup-multipath.sh` after
-  `network-online.target`.
-* `tproxy-routing.service` → runs `setup-tproxy.sh` after
-  `multipath-routing.service` and `docker.service`; the script itself polls
-  for the Mihomo listeners (up to `TPROXY_WAIT_TIMEOUT`) before touching any
-  firewall state.
-* `monitor-uplink.service` + `monitor-uplink.timer` → periodic health
-  check (the service has no `[Install]` section; only the timer is enabled)
-  that calls `monitor-uplink.sh`, which restarts
-  `multipath-routing.service` at most once per run on state change or
-  breakage, then ensures an enabled TProxy service is active. TProxy
-  startup failures are also retried on runs without a routing change;
-  disabled or masked units are not automatically started.
-* `install.sh` rewrites the `/root/faure.sh` paths in the units to the
-  actual project directory, escaping spaces and systemd path syntax.
+- Never use a global `flush ruleset`. Setup/teardown own only these three tables,
+  not the system firewall or Docker's tables/chains. Do not put custom rules in
+  the owned tables: replacement intentionally removes them.
+- nftables `accept` ends **one base chain**, not all later hooks. TProxy and DNS
+  explicitly skip both WAN marks to preserve replies to WAN-originated flows.
+- TProxy matches `iifname LAN_IF` and `ip saddr LAN_NET`. Router-local addresses,
+  private/link-local/multicast/reserved destinations, and TCP/UDP port 53 bypass
+  the proxy; DNS is handled in the later NAT hook.
+- The router's own outbound traffic and Docker bridge-originated traffic are
+  not intercepted. This is not the NixOS-specific local-process proxy mode.
+- Router-local destinations bypass TProxy before Docker's DNAT. DNS NAT runs
+  later and skips already-DNATed traffic, preserving published container ports.
+- Masquerade and TTL rules cover **configured** uplinks, even temporarily
+  unplugged ones. Connection marks and per-uplink source rules are installed
+  only where the necessary uplink addressing/gateway exists.
+- Other firewalls can still drop packets. Permit the required LAN
+  input/forwarding in the existing firewall; this toolkit does not replace its
+  security policy or disable Docker's forwarding policy.
+- The proxy and dual-WAN routing remain IPv4-only. `inet` TTL/quota rules also
+  cover IPv6 without separate tools; enabling IPv6 itself requires a separate
+  addressing/routing policy.
 
-## Safe Regression Checks
+Useful read-only diagnostics:
 
-From the repository root, run:
+```bash
+sudo nft list table inet faure_multipath
+sudo nft list table ip faure_tproxy
+sudo nft list set inet faure_traffic blocked_ifaces
+ip rule show
+ip route show table 200
+```
+
+See the [legacy migration procedure](../README.md#migrating-from-the-legacy-firewall)
+before replacing an older deployment. No legacy firewall backend or automatic
+legacy-rule cleanup remains in these scripts.
+
+## Systemd and Verification
+
+- `multipath-routing.service` runs after `network-online.target` and any enabled
+  `nftables.service`. The installer does not enable a global nftables ruleset.
+- `tproxy-routing.service` requires multipath and runs after Docker. It waits
+  for proxy/DNS listeners before applying interception.
+- `monitor-uplink.timer` runs the non-enabled `monitor-uplink.service`. The
+  monitor restarts multipath at most once per run on routing/IP/gateway/state
+  changes or a missing `inet faure_multipath` table. It starts enabled but
+  inactive TProxy and restarts active TProxy if `ip faure_tproxy` is missing.
+  Disabled or masked TProxy units are left alone.
+- Only successful multipath setup writes the uplink state, so failed routing
+  restarts are retried. nftables query failures are reported, not interpreted
+  as missing tables; inspection/service failures exit non-zero. Avoid global
+  firewall flushes even though the next timer run can recreate missing owned
+  tables. The monitor does not audit individual rules inside existing tables.
+- [../install.sh](../install.sh) rewrites and escapes executable paths for the
+  checkout location, preserves existing overrides, and enables units without
+  starting routing or applying sysctls.
+
+The network verifier checks individual nftables chains, hook priorities,
+configured ports/marks, masquerade, TTL/Hop-Limit and the TProxy delivery route.
+Policy checks match mark/source selectors and numeric destination table IDs,
+including hosts with `rt_tables` aliases. Per-uplink routes must match the
+current device, source address and gateway, using the same helper as the monitor.
+It exits non-zero on missing/stale state or permission/query failures. TProxy
+is optional only when its nftables table and policy rules are absent. Secondary
+source/table checks are skipped when the secondary uplink has no IPv4 address.
+
+## Safe Tests
+
+From the repository root:
 
 ```bash
 bash tests/regression.sh
+bash tests/nftables.sh
 ```
 
-The tests use temporary files and mocked network/systemd commands; they
-source guarded function definitions without invoking the installer or
-setup/monitor entrypoints. They require neither root nor Linux networking
-and run in CI alongside the static checks described in
-[`../AGENTS.md`](../AGENTS.md). They do not replace end-to-end testing in a
-disposable Debian/Ubuntu VM.
+- [../tests/regression.sh](../tests/regression.sh) uses temporary fixtures and
+  mocked commands. It needs no root or Linux networking and never runs
+  installer/setup/monitor entrypoints. Cases cover destructive configuration
+  rejection, route-mode validation, quota overflow, missing-table recovery,
+  disabled services, rollback failures and verifier false positives.
+- [../tests/nftables.sh](../tests/nftables.sh) requires Linux, `nft`, `ip`,
+  `unshare`, `nsenter` and Python 3. It creates private user/network namespaces
+  and refuses the original namespaces. It validates real batches, atomic
+  failure, idempotence, configuration changes, independent quota blocks,
+  verifier failures, TCP/UDP TProxy original destinations, DNS delivery,
+  published-port coexistence and WAN-mark bypass. It does not invoke host
+  services, apply sysctls or write quota state.
+- If unprivileged namespaces are restricted, use a disposable VM or run
+  `sudo bash tests/nftables.sh`; namespace isolation remains mandatory.
+  CI runs both suites, including the isolated kernel tests.
+
+See [../AGENTS.md](../AGENTS.md) for static checks. Full installer/monitor
+lifecycle testing still requires a disposable Debian/Ubuntu VM with isolated
+filesystem and services; a network namespace alone is insufficient.

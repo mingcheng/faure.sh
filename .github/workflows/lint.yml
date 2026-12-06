@@ -19,6 +19,20 @@ jobs:
       - name: Run mocked regression tests
         run: bash tests/regression.sh
 
+  nftables:
+    name: Isolated nftables integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2 python3 util-linux
+      - name: Test rules and TCP/UDP delivery in private namespaces
+        # Root avoids runner restrictions on unprivileged user namespaces.
+        # The test still requires new user AND network namespaces.
+        run: sudo bash tests/nftables.sh
+
   shellcheck:
     name: ShellCheck (bash scripts)
     runs-on: ubuntu-latest

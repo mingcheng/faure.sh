@@ -11,7 +11,7 @@
 # File Created: 2025-12-31 10:33:40
 #
 # Modified By: mingcheng <mingcheng@apache.org>
-# Last Modified: 2026-12-05 23:00:00
+# Last Modified: 2026-12-06
 ##
 
 # Source configuration (defaults + optional /etc/faure override).
@@ -53,6 +53,34 @@ use_report_logging() {
     log_warn() { printf '%b[WARN]%b %s\n' "$COLOR_YELLOW" "$COLOR_NC" "$*"; }
     log_info() { printf '       %s\n' "$*"; }
     log_head() { printf '%b%s%b\n' "$COLOR_CYAN" "$*" "$COLOR_NC"; }
+}
+
+require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        log_error "This script must be run as root."
+        return 1
+    fi
+}
+
+require_commands() {
+    local cmd
+    for cmd in "$@"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            log_error "Command '$cmd' is required but not found."
+            return 1
+        fi
+    done
+}
+
+# Validate before arithmetic: leading zeroes imply octal in Bash, and long
+# decimal inputs can overflow before a range comparison rejects them.
+validate_uint() {
+    local name=$1 value=$2 minimum=$3 maximum=$4
+    if ! [[ $value =~ ^(0|[1-9][0-9]{0,9})$ ]] \
+        || [ "$value" -lt "$minimum" ] || [ "$value" -gt "$maximum" ]; then
+        log_error "$name must be a decimal integer in $minimum..$maximum (got '$value')."
+        return 1
+    fi
 }
 
 # --- Network Helper Functions ---
@@ -139,6 +167,36 @@ get_gateway() {
     echo "$gw"
 }
 
+# Return 0 when an addressed uplink needs repair, 1 when current or unaddressed.
+# Shared by monitoring and verification so both detect DHCP changes identically.
+uplink_needs_restore() {
+    local iface=$1 table=$2 gw current_ip route detected_gw
+
+    current_ip=$(get_ip "$iface")
+    [ -n "$current_ip" ] || return 1
+
+    if ! route=$(ip -4 route show table "$table" default 2>/dev/null) || [ -z "$route" ]; then
+        log_warn "Interface $iface has IPv4, but table $table has no default route."
+        return 0
+    fi
+    if [[ " $route " != *" dev $iface "* || " $route " != *" src $current_ip "* ]]; then
+        log_warn "Table $table no longer matches $iface ($current_ip)."
+        return 0
+    fi
+
+    gw=$(awk '$2 == "via" { print $3; exit }' <<<"$route")
+    detected_gw=$(get_gateway "$iface" "$table")
+    if [ -n "$detected_gw" ] && [ "$gw" != "$detected_gw" ]; then
+        log_warn "Gateway for $iface changed from ${gw:-<none>} to $detected_gw."
+        return 0
+    fi
+    if [ -n "$gw" ] && ! ip route get "$gw" dev "$iface" >/dev/null 2>&1; then
+        log_warn "Gateway $gw in table $table is unreachable from $iface."
+        return 0
+    fi
+    return 1
+}
+
 # Probe Internet reachability through a specific uplink.
 # Usage: check_connectivity <interface> <gateway> [timeout]
 #
@@ -218,13 +276,6 @@ uplink_state() {
     esac
 }
 
-# --- iptables helpers -------------------------------------------------------
-
-# Comment tags for rules owned by faure.sh so cleanup never touches unrelated
-# rules (such as Docker's NAT / PREROUTING chains).
-FAURE_MULTIPATH_MASQ_TAG="faure-multipath-masq"
-FAURE_TPROXY_DNS_TAG="faure-tproxy-dns"
-
 # Delete IPv4 main-table default routes that egress through any of the given
 # interfaces (directly or as a multipath nexthop), preserving default routes
 # on unmanaged interfaces.
@@ -258,136 +309,150 @@ delete_managed_default_routes() {
     done < <(ip -o -4 route show default 2>/dev/null || true)
 }
 
-# Remove TProxy firewall rules, policy routing rules, and routing table.
-# Docker-safe: only touches our namespaced chain and tagged/scoped DNS rules.
-cleanup_tproxy_firewall() {
-    local proto chain_re
+# --- nftables helpers -------------------------------------------------------
 
-    log_info "Cleaning up existing TPROXY firewall rules..."
-
-    # Detach our chain from PREROUTING whatever its matchers were.
-    if [ -n "${CHAIN_NAME:-}" ]; then
-        chain_re="${CHAIN_NAME//./\\.}"
-        delete_rules iptables mangle PREROUTING "-j ${chain_re}( |$)"
-        iptables -t mangle -F "$CHAIN_NAME" 2>/dev/null || true
-        iptables -t mangle -X "$CHAIN_NAME" 2>/dev/null || true
-    fi
-
-    # Routing rules / table.
-    while ip rule del priority "$PRIO_TPROXY" 2>/dev/null; do :; done
-    while ip rule del fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
-    while ip rule del lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
-    ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
-
-    # NAT DNS redirect (scoped, so Docker rules are unaffected).
-    delete_rules iptables nat PREROUTING "--comment \"?${FAURE_TPROXY_DNS_TAG}\"?( |$)"
-    # Legacy untagged rules from older versions of setup-tproxy.sh.
-    if [ -n "${LAN_IF:-}" ] && [ -n "${LAN_NET:-}" ] && [ -n "${TPROXY_DNS_PORT:-}" ]; then
-        for proto in udp tcp; do
-            while iptables -t nat -D PREROUTING -i "$LAN_IF" -s "$LAN_NET" -p "$proto" --dport 53 \
-                -j REDIRECT --to-ports "$TPROXY_DNS_PORT" 2>/dev/null; do :; done
-        done
-    fi
-
-    log_info "Cleanup completed."
-}
-
-# Remove FORWARD DROP rules installed by monitor-traffic-limit.sh for <iface>.
-# IPv6 cleanup is best-effort.
-# Usage: clear_traffic_limit_block <iface>
-clear_traffic_limit_block() {
-    local iface=${1:-} cmd removed=0
-    [ -n "$iface" ] || return 0
-    for cmd in iptables ip6tables; do
-        command -v "$cmd" >/dev/null 2>&1 || continue
-        while "$cmd" -D FORWARD -i "$iface" -j DROP 2>/dev/null; do removed=1; done
-        while "$cmd" -D FORWARD -o "$iface" -j DROP 2>/dev/null; do removed=1; done
-    done
-    if [ "$removed" -eq 1 ]; then
-        log_info "Removed traffic-limit FORWARD block rules on $iface."
-    fi
-}
-
-# Print the rules of <table>/<chain> (iptables -S form) matching <ERE>.
-# Prints nothing if the tool is missing or nothing matches.
-# Usage: find_rules <iptables|ip6tables> <table> <chain> <regex>
-find_rules() {
-    local cmd=$1 table=$2 chain=$3 regex=$4
-    command -v "$cmd" >/dev/null 2>&1 || return 0
-    "$cmd" -t "$table" -S "$chain" 2>/dev/null | grep -E -- "$regex" || true
-}
-
-# Parse iptables' double-quoted/escaped `-S` arguments without evaluating
-# shell syntax. Delete exact rules, not indices that concurrent inserts
-# (e.g. Docker) could shift between listing and deletion.
-# Usage: delete_rules <iptables|ip6tables> <table> <chain> <regex>
-delete_rules() {
-    local cmd=$1 table=$2 chain=$3 regex=$4 line rules char word index
-    local quoted escaped started
-    local -a rule=()
-    command -v "$cmd" >/dev/null 2>&1 || return 0
-    if ! rules=$("$cmd" -t "$table" -S "$chain"); then
-        log_error "Cannot list $cmd rules in $table/$chain."
+validate_interface_name() {
+    if ! [[ $1 =~ ^[A-Za-z0-9_.:@-]{1,15}$ ]] || [ "$1" = "." ] || [ "$1" = ".." ]; then
+        log_error "Invalid interface name '$1' (expected 1..15 letters, digits, _, ., :, @ or -)."
         return 1
     fi
-
-    while IFS= read -r line; do
-        [[ $line == "-A $chain "* && $line =~ $regex ]] || continue
-        rule=()
-        word="" quoted=0 escaped=0 started=0
-        for ((index = 0; index < ${#line}; index++)); do
-            char=${line:index:1}
-            if [ "$escaped" -eq 1 ]; then
-                word+="$char"
-                escaped=0
-            elif [ "$char" = '\' ]; then
-                escaped=1
-                started=1
-            elif [ "$char" = '"' ]; then
-                quoted=$((1 - quoted))
-                started=1
-            elif [ "$quoted" -eq 0 ] && [[ $char == ' ' || $char == $'\t' ]]; then
-                if [ "$started" -eq 1 ]; then
-                    rule+=("$word")
-                    word="" started=0
-                fi
-            else
-                word+="$char"
-                started=1
-            fi
-        done
-        if [ "$quoted" -ne 0 ] || [ "$escaped" -ne 0 ]; then
-            log_error "Cannot parse quoted rule from $cmd $table/$chain."
-            return 1
-        fi
-        [ "$started" -eq 0 ] || rule+=("$word")
-        rule[0]="-D"
-        if ! "$cmd" -t "$table" "${rule[@]}"; then
-            log_error "Cannot delete matching rule from $cmd $table/$chain."
-            return 1
-        fi
-    done <<<"$rules"
 }
 
-# --- Tethering / Hotspot detection bypass ---------------------------------
-#
-# Rewrite the IPv4 TTL (and IPv6 Hop-Limit) of every packet leaving the
-# given WAN interface to a fixed value. This is applied in mangle POSTROUTING
-# *after* the kernel's normal forwarding decrement, so the packet egresses
-# with exactly $TTL_BYPASS_VALUE regardless of how many internal hops it
-# took. Carriers that detect tethering by looking for the "off-by-one" TTL
-# fingerprint (TTL = phone_default - 1) are defeated.
-#
-# Notes:
-#   * iptables `TTL` target needs xt_TTL; ip6tables `HL` target needs xt_HL.
-#     Both are part of the standard `iptables-extensions` package on Debian
-#     and are auto-loaded by the kernel on first use. IPv6 is best-effort:
-#     if the module is missing we warn and continue.
-#   * Idempotent: any pre-existing TTL/HL rule for the interface (regardless
-#     of the previous value) is removed before the new one is appended, so
-#     repeated invocations (e.g. via monitor-uplink) do not stack rules.
-#   * If $TTL_BYPASS_ENABLED is 0/false/empty, this becomes a no-op cleanup
-#     so flipping the toggle off and re-running setup removes the rules.
+validate_uplink_interfaces() {
+    validate_interface_name "$IF1" || return 1
+    if [ -n "${IF2:-}" ]; then
+        validate_interface_name "$IF2" || return 1
+    fi
+}
+
+validate_routing_config() {
+    local table prio seen=" "
+    # Setup and teardown flush these tables and delete rules by priority.
+    # Reject kernel-reserved IDs and collisions before either operation.
+    for table in "$TABLE1" "$TABLE2" "$TPROXY_TABLE"; do
+        validate_uint "Routing table ID" "$table" 1 4294967295 || return 1
+        case "$table" in
+            253 | 254 | 255)
+                log_error "Routing table $table is reserved for the system."
+                return 1
+                ;;
+        esac
+    done
+    if ((TABLE1 == TABLE2 || TABLE1 == TPROXY_TABLE || TABLE2 == TPROXY_TABLE)); then
+        log_error "TABLE1, TABLE2 and TPROXY_TABLE must be distinct."
+        return 1
+    fi
+    for prio in "$PRIO_MARK1" "$PRIO_MARK2" "$PRIO_TPROXY" "$PRIO_SRC1" "$PRIO_SRC2"; do
+        validate_uint "Policy rule priority" "$prio" 1 32765 || return 1
+        if [[ $seen == *" $prio "* ]]; then
+            log_error "Policy rule priorities must be distinct (duplicate $prio)."
+            return 1
+        fi
+        seen+="$prio "
+    done
+    for prio in "$PRIO_MARK1" "$PRIO_MARK2" "$PRIO_TPROXY"; do
+        if [ "$prio" -ge "$PRIO_SRC1" ] || [ "$prio" -ge "$PRIO_SRC2" ]; then
+            log_error "Fwmark priorities must precede both source-rule priorities."
+            return 1
+        fi
+    done
+}
+
+validate_nft_config() {
+    local mark a b c d prefix octet='(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+    validate_routing_config || return 1
+    validate_uplink_interfaces || return 1
+    validate_interface_name "$LAN_IF" || return 1
+    if ! [[ $LAN_NET =~ ^$octet(\.$octet){3}/(0|[1-9]|[12][0-9]|3[0-2])$ ]]; then
+        log_error "LAN_NET must be an IPv4 CIDR subnet."
+        return 1
+    fi
+    IFS=./ read -r a b c d prefix <<<"$LAN_NET"
+    if ((((a << 24) | (b << 16) | (c << 8) | d) & ((1 << (32 - prefix)) - 1))); then
+        log_error "LAN_NET must use the network address, not an address with host bits set."
+        return 1
+    fi
+    for mark in "$MARK1" "$MARK2" "$TPROXY_MARK"; do
+        if ! [[ $mark =~ ^(0x[[:xdigit:]]{1,8}|[1-9][0-9]{0,9})$ ]] \
+            || ((mark < 1 || mark > 4294967295)); then
+            log_error "Firewall marks must be non-zero 32-bit decimal or hexadecimal integers (got '$mark')."
+            return 1
+        fi
+    done
+    if ((MARK1 == MARK2 || MARK1 == TPROXY_MARK || MARK2 == TPROXY_MARK)); then
+        log_error "MARK1, MARK2 and TPROXY_MARK must be distinct."
+        return 1
+    fi
+}
+
+validate_ttl_config() {
+    case "${TTL_BYPASS_ENABLED:-1}" in
+        1 | true | TRUE | yes | on | 0 | false | FALSE | no | off) ;;
+        *)
+            log_error "TTL_BYPASS_ENABLED must be 1/0, true/false, yes/no or on/off."
+            return 1
+            ;;
+    esac
+    if ttl_bypass_enabled; then
+        validate_uint TTL_BYPASS_VALUE "$TTL_BYPASS_VALUE" 1 255 || return 1
+    fi
+}
+
+# Read a complete batch on stdin; --check validates without applying it.
+# shellcheck disable=SC2120 # Setup scripts pass --check; cleanup uses no options.
+nft_transaction() {
+    if ! nft "$@" -f -; then
+        log_error "nftables transaction failed; existing nftables state was preserved."
+        return 1
+    fi
+}
+
+# Creating and deleting in the same transaction also works when absent.
+nft_delete_table() {
+    nft_transaction <<EOF
+table $1 $2
+delete table $1 $2
+EOF
+}
+
+# 0 = present, 1 = absent, 2 = query failure. Permission/tool errors must not
+# masquerade as missing tables and trigger unnecessary service restarts.
+nft_table_exists() {
+    local tables
+    if ! tables=$(nft list tables); then
+        log_error "Cannot query nftables tables."
+        return 2
+    fi
+    grep -qxF "table $1 $2" <<<"$tables"
+}
+
+clear_tproxy_policy_rules() {
+    while ip rule del priority "$PRIO_TPROXY" 2>/dev/null; do :; done
+    while ip rule del lookup "$TPROXY_TABLE" 2>/dev/null; do :; done
+}
+
+cleanup_tproxy_firewall() {
+    validate_routing_config || return 1
+    log_info "Removing TPROXY nftables and policy routing..."
+    nft_delete_table ip faure_tproxy || return 1
+    clear_tproxy_policy_rules
+    ip route flush table "$TPROXY_TABLE" 2>/dev/null || true
+}
+
+# Preserve blocks on other interfaces, including concurrent monitor runs.
+clear_traffic_limit_block() {
+    local iface=${1:-}
+    validate_interface_name "$iface" || return 1
+    nft_transaction <<EOF
+table inet faure_traffic {
+    set blocked_ifaces {
+        type ifname
+    }
+}
+add element inet faure_traffic blocked_ifaces { "$iface" }
+delete element inet faure_traffic blocked_ifaces { "$iface" }
+EOF
+}
 
 # Return success when TTL_BYPASS_ENABLED is set to a truthy value.
 ttl_bypass_enabled() {
@@ -395,70 +460,4 @@ ttl_bypass_enabled() {
         1 | true | TRUE | yes | on) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-# Print the live mangle/POSTROUTING TTL/HL rewrite rules (iptables -S form)
-# for <iface>. Prints nothing if the tool is missing or no rule matches.
-# Usage: egress_rewrite_rules <iptables|ip6tables> <TTL|HL> <iface>
-egress_rewrite_rules() {
-    find_rules "$1" mangle POSTROUTING "$(egress_rewrite_regex "$2" "$3")"
-}
-
-# ERE matching the TTL/HL rewrite rules on <iface> (or any iface when omitted).
-# Usage: egress_rewrite_regex <TTL|HL> [iface]
-egress_rewrite_regex() {
-    local target=$1 iface=${2:-}
-    if [ -n "$iface" ]; then
-        printf '^-A POSTROUTING .*-o %s .*-j %s( |$)' "${iface//./\\.}" "$target"
-    else
-        printf '^-A POSTROUTING .*-o [^[:space:]]+ .*-j %s( |$)' "$target"
-    fi
-}
-
-# Remove any TTL/HL rewrite rule installed on the given iface (or across all
-# interfaces when "--all" is passed, so value/interface changes or legacy
-# duplicates are cleaned up too).
-# Usage: clear_ttl_bypass <iface|--all>
-clear_ttl_bypass() {
-    local iface=${1:-} match=""
-    [ -n "$iface" ] || return 0
-    [ "$iface" = "--all" ] || match=$iface
-    delete_rules iptables mangle POSTROUTING "$(egress_rewrite_regex TTL "$match")" || return 1
-    delete_rules ip6tables mangle POSTROUTING "$(egress_rewrite_regex HL "$match")" 2>/dev/null \
-        || log_warn "Could not clear IPv6 Hop-Limit rules on ${match:-all interfaces}."
-}
-
-# Apply (or, if disabled, just clean up) the TTL/HL rewrite on a WAN iface.
-# Usage: apply_ttl_bypass <iface>
-apply_ttl_bypass() {
-    local iface=${1:-} val=${TTL_BYPASS_VALUE:-}
-    [ -n "$iface" ] || return 0
-
-    # Always clear first so toggling the feature off removes the rules.
-    clear_ttl_bypass "$iface" || return 1
-
-    if ! ttl_bypass_enabled; then
-        log_info "TTL bypass disabled; skipping $iface."
-        return 0
-    fi
-
-    if ! [[ $val =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 255 ]; then
-        log_warn "TTL_BYPASS_VALUE='$val' is not an integer in 1..255; skipping $iface."
-        return 0
-    fi
-
-    if iptables -t mangle -A POSTROUTING -o "$iface" -j TTL --ttl-set "$val" 2>/dev/null; then
-        log_info "TTL bypass: $iface egress TTL pinned to $val (IPv4)."
-    else
-        log_warn "TTL bypass: failed to install IPv4 TTL rule on $iface (xt_TTL module missing?)."
-    fi
-
-    # IPv6 is best-effort: skip silently when ip6tables or kernel IPv6 is absent.
-    if command -v ip6tables >/dev/null 2>&1 && [ -d /proc/sys/net/ipv6 ]; then
-        if ip6tables -t mangle -A POSTROUTING -o "$iface" -j HL --hl-set "$val" 2>/dev/null; then
-            log_info "TTL bypass: $iface egress Hop-Limit pinned to $val (IPv6)."
-        else
-            log_warn "TTL bypass: failed to install IPv6 HL rule on $iface (xt_HL module missing?)."
-        fi
-    fi
 }

@@ -11,7 +11,8 @@ This directory contains optional Docker Compose stacks that complement the gatew
 ## Notes
 
 - Adjust DNS, IP addresses, and volume paths in each `compose.yaml` to match your environment before first launch.
-- For TProxy integration, ensure Mihomo is running and reachable before enabling the `tproxy-routing.service` systemd unit.
+- For TProxy integration, use host networking and bind both TCP/UDP TProxy and DNS listeners to LAN-reachable addresses before starting `tproxy-routing.service`. Ports must match `TPROXY_PORT` / `TPROXY_DNS_PORT` in `/etc/faure/config.sh`.
+- The gateway manages dedicated nftables tables without changing Docker's firewall backend or flushing its rules. Bridge-originated traffic is not intercepted; see [hook ordering and firewall boundaries](../scripts/README.md#nftables-and-docker-coexistence).
 - Logs are capped via the `json-file` driver in each stack to avoid filling the disk on long-running gateways.
 
 ## Secrets
